@@ -77,7 +77,8 @@ const TAB_LABELS: Record<keyof MainTabParamList, string> = {
 
     const isCompany = role === 'COMPANY';
     const employerWeb = Platform.OS === 'web' && isCompany;
-    const sidebar = employerWeb && width >= webLayout.desktop;
+    const responsiveWeb = Platform.OS === 'web' && (isCompany || role === 'USER');
+    const sidebar = responsiveWeb && width >= webLayout.desktop;
 
     return (
     // ---- Tab.Navigator ----
@@ -112,9 +113,9 @@ const TAB_LABELS: Record<keyof MainTabParamList, string> = {
         },
 
         // ---- Nhãn dưới icon ----
-        tabBarLabel: employerWeb && route.name === 'HomeTab' ? 'Tổng quan' : TAB_LABELS[route.name as keyof MainTabParamList],
-        tabBarPosition: employerWeb ? (sidebar ? 'left' : 'top') : 'bottom',
-        ...(employerWeb ? {
+        tabBarLabel: employerWeb && route.name === 'HomeTab' ? 'Tổng quan' : responsiveWeb && !isCompany && route.name === 'Search' ? 'Tìm việc / Công ty' : TAB_LABELS[route.name as keyof MainTabParamList],
+        tabBarPosition: responsiveWeb ? (sidebar ? 'left' : 'top') : 'bottom',
+        ...(responsiveWeb ? {
           tabBarLabelPosition: sidebar || width >= webLayout.tablet ? 'beside-icon' as const : 'below-icon' as const,
           tabBarActiveBackgroundColor: '#EEF2FF',
           tabBarItemStyle: {
@@ -128,10 +129,10 @@ const TAB_LABELS: Record<keyof MainTabParamList, string> = {
         // active tint: tab đang chọn → màu indigo (#4F46E5)
         // inactive tint: tab không chọn → màu xám (#9CA3AF)
         tabBarActiveTintColor: '#4F46E5',
-        tabBarInactiveTintColor: employerWeb ? '#64748B' : '#9CA3AF',
+        tabBarInactiveTintColor: responsiveWeb ? '#64748B' : '#9CA3AF',
 
         // ---- Style thanh tab ----
-        tabBarStyle: employerWeb ? {
+        tabBarStyle: responsiveWeb ? {
           backgroundColor: '#fff',
           borderTopWidth: 0,
           borderBottomWidth: sidebar ? 0 : 1,
@@ -154,7 +155,7 @@ const TAB_LABELS: Record<keyof MainTabParamList, string> = {
 
         // ---- Style chữ label ----
         tabBarLabelStyle: {
-          fontSize: employerWeb ? (sidebar || width >= webLayout.tablet ? 13 : 11) : 11,
+          fontSize: responsiveWeb ? (sidebar || width >= webLayout.tablet ? 13 : 11) : 11,
           fontWeight: '600',                           // Hơi đậm
         },
       })}

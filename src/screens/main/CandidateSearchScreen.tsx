@@ -11,6 +11,8 @@ import {
   RefreshControl,
   Modal,
   Image,
+  Platform,
+  useWindowDimensions,
 } from 'react-native';
 import { useNavigation, useFocusEffect } from '@react-navigation/native';
 import type { CompositeNavigationProp } from '@react-navigation/native';
@@ -20,6 +22,7 @@ import type { MainTabParamList, RootStackParamList, CandidateSummaryResponse } f
 import { searchCandidates } from '@/services/employeeService';
 import { CITIES, getCityLabel } from '@/constants/cities';
 import { Ionicons } from '@expo/vector-icons';
+import { webLayout } from '@/config/layout';
 
 // Kỹ năng phổ biến cho modal lọc (preset tiện lợi — BE match theo tên chính xác)
 const SKILL_OPTIONS: string[] = [
@@ -40,6 +43,10 @@ type CandidateSearchNav = CompositeNavigationProp<
 
 export default function CandidateSearchScreen() {
   const navigation = useNavigation<CandidateSearchNav>();
+  const { width } = useWindowDimensions();
+  const isWeb = Platform.OS === 'web';
+  const wide = isWeb && width >= webLayout.desktop;
+  const compact = isWeb && width < webLayout.tablet;
 
   // ---- State: dữ liệu list ----
   const [candidates, setCandidates] = useState<CandidateSummaryResponse[]>([]);
@@ -66,6 +73,10 @@ export default function CandidateSearchScreen() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
   const [picker, setPicker] = useState<PickerKind>(null);
+  const requestId = useRef(0);
+  const pendingPage = useRef(false);
+  const failedPage = useRef<{ page: number; mode: 'initial' | 'refresh' | 'append' } | null>(null);
+  const [total, setTotal] = useState<number | null>(null);
 
   /**
    * fetchCandidates — Tải 1 trang ứng viên (OFFSET pagination).
@@ -74,6 +85,11 @@ export default function CandidateSearchScreen() {
    * @param mode  'initial'/'refresh' (thay toàn bộ) | 'append' (thêm vào cuối)
    */
   const fetchCandidates = useCallback(async (page: number, mode: 'initial' | 'refresh' | 'append') => {
+    if (isWeb && mode === 'append' && pendingPage.current) return;
+    const request = ++requestId.current;
+    pendingPage.current = true;
+    failedPage.current = null;
+    if (isWeb) { setLoading(false); setRefreshing(false); setLoadingMore(false); }
     if (mode === 'append') setLoadingMore(true);
     else if (mode === 'refresh') setRefreshing(true);
     else setLoading(true);
@@ -89,23 +105,36 @@ export default function CandidateSearchScreen() {
         size: 20,
       });
 
-      setCandidates((prev) => (mode === 'append' ? [...prev, ...result.items] : result.items));
+      if (isWeb && request !== requestId.current) return;
+      setTotal(result.totalItems);
+      setCandidates((prev) => (mode === 'append' ? [...prev, ...result.items.filter((item) => !prev.some((existing) => existing.id === item.id))] : result.items));
       pageRef.current = page;
       setHasNext(result.hasNext);
     } catch (err: any) {
+      if (isWeb && request !== requestId.current) return;
+      failedPage.current = { page, mode };
+      if (isWeb && [401, 403].includes(err.response?.status)) {
+        setCandidates([]);
+        setTotal(null);
+        setHasNext(false);
+      }
       setError(err.response?.data?.message || 'Không thể tải danh sách ứng viên');
     } finally {
-      setLoading(false);
-      setRefreshing(false);
-      setLoadingMore(false);
+      if (!isWeb || request === requestId.current) {
+        pendingPage.current = false;
+        setLoading(false);
+        setRefreshing(false);
+        setLoadingMore(false);
+      }
     }
-  }, []);
+  }, [isWeb]);
 
   // ---- Load trang đầu mỗi khi màn hình được focus ----
   useFocusEffect(
     React.useCallback(() => {
       fetchCandidates(0, 'initial');
-    }, [fetchCandidates]),
+      return () => { if (isWeb) { requestId.current += 1; pendingPage.current = false; } };
+    }, [fetchCandidates, isWeb]),
   );
 
   /** resetAndFetch — Xoá list cũ rồi tải lại từ trang đầu (khi đổi filter). */
@@ -120,6 +149,7 @@ export default function CandidateSearchScreen() {
     if (next.skills !== undefined) { skillsRef.current = next.skills; setSkills(next.skills); }
     if (next.openToWork !== undefined) { openToWorkRef.current = next.openToWork; setOpenToWork(next.openToWork); }
     setCandidates([]);
+    setTotal(null);
     fetchCandidates(0, 'initial');
   }, [fetchCandidates]);
 
@@ -141,6 +171,7 @@ export default function CandidateSearchScreen() {
 
   // ---- Handler: cuộn tới cuối → load trang kế ----
   const handleLoadMore = () => {
+    if (isWeb && (pendingPage.current || failedPage.current)) return;
     if (!hasNext || loadingMore || loading || refreshing) return;
     fetchCandidates(pageRef.current + 1, 'append');
   };
@@ -151,7 +182,9 @@ export default function CandidateSearchScreen() {
   const renderCandidate = ({ item }: { item: CandidateSummaryResponse }) => {
     return (
       <TouchableOpacity
-        style={styles.candidateCard}
+        accessibilityRole="button"
+        accessibilityLabel={`${item.fullName || 'Ứng viên'}, ${item.title || 'Chưa có chức danh'}${item.isOpenToWork ? ', sẵn sàng làm việc' : ''}`}
+        style={[styles.candidateCard, isWeb && web.candidateCard, compact && web.compactCard]}
         activeOpacity={0.7}
         onPress={() => navigation.navigate('EmployeePublicProfile', { employeeId: item.id })}
       >
@@ -168,8 +201,8 @@ export default function CandidateSearchScreen() {
           )}
 
           <View style={styles.cardHeaderInfo}>
-            <View style={styles.nameRow}>
-              <Text style={styles.candidateName} numberOfLines={1}>
+            <View style={[styles.nameRow, isWeb && web.nameRow]}>
+              <Text style={[styles.candidateName, isWeb && web.candidateName]} numberOfLines={isWeb ? undefined : 1}>
                 {item.fullName ?? 'Ứng viên'}
               </Text>
               {/* Badge "Sẵn sàng làm việc" */}
@@ -180,7 +213,7 @@ export default function CandidateSearchScreen() {
                 </View>
               )}
             </View>
-            <Text style={styles.candidateTitle} numberOfLines={1}>
+            <Text style={[styles.candidateTitle, isWeb && web.secondary]} numberOfLines={isWeb ? undefined : 1}>
               {item.title || 'Chưa có chức danh'}
             </Text>
             {item.city ? (
@@ -211,6 +244,72 @@ export default function CandidateSearchScreen() {
       </TouchableOpacity>
     );
   };
+
+  const retryWeb = () => {
+    const failed = failedPage.current;
+    if (failed) void fetchCandidates(failed.page, failed.mode);
+    else void fetchCandidates(0, 'refresh');
+  };
+
+  if (isWeb) {
+    return (
+      <View style={web.page}>
+        <View style={[web.shell, compact && web.compact]}>
+          <View style={web.header}>
+            <View style={web.heading}>
+              <Text style={web.eyebrow}>FINDJOB / NHÀ TUYỂN DỤNG</Text>
+              <Text accessibilityRole="header" style={web.title}>Tìm kiếm ứng viên</Text>
+              <Text style={web.subtitle}>Khám phá những hồ sơ công khai phù hợp với đội ngũ của bạn.</Text>
+            </View>
+            <TouchableOpacity accessibilityRole="button" accessibilityLabel="Làm mới danh sách ứng viên" disabled={loading || refreshing || loadingMore} style={web.secondaryButton} onPress={() => fetchCandidates(0, 'refresh')}>
+              {refreshing ? <ActivityIndicator color="#4F46E5" /> : <Ionicons name="refresh-outline" size={19} color="#4F46E5" />}
+              <Text style={web.actionText}>Làm mới</Text>
+            </TouchableOpacity>
+          </View>
+          <View style={web.searchRow}>
+            <Ionicons name="search-outline" size={21} color="#64748B" />
+            <TextInput accessibilityLabel="Tìm ứng viên theo tên, chức danh hoặc kỹ năng" style={web.searchInput} placeholder="Tên, chức danh hoặc kỹ năng…" placeholderTextColor="#64748B" value={search} onChangeText={setSearch} autoCorrect={false} returnKeyType="search" onSubmitEditing={handleSearch} />
+            <TouchableOpacity accessibilityRole="button" onPress={handleSearch} style={web.primary}><Text style={web.primaryText}>Tìm kiếm</Text></TouchableOpacity>
+          </View>
+          <View style={[web.body, !wide && web.stacked]}>
+            <ScrollView style={[web.filters, !wide && web.filtersNarrow]} contentContainerStyle={web.filterContent}>
+              <View style={web.filterHeading}><Text accessibilityRole="header" style={web.panelTitle}>Bộ lọc ứng viên</Text><Ionicons name="options-outline" size={20} color="#4F46E5" /></View>
+              <Text style={web.label}>Thành phố</Text>
+              <ScrollView style={web.cityList} nestedScrollEnabled>
+                {[{ value: '', label: 'Tất cả thành phố' }, ...CITIES].map((entry) => {
+                  const selected = (city ?? '') === entry.value;
+                  return <TouchableOpacity key={entry.value} accessibilityRole="radio" accessibilityState={{ checked: selected }} onPress={() => resetAndFetch({ city: entry.value || null })} style={[web.cityOption, selected && web.selected]}><Text style={[web.optionText, selected && web.actionText]}>{entry.label}</Text>{selected && <Ionicons name="checkmark" size={16} color="#4F46E5" />}</TouchableOpacity>;
+                })}
+              </ScrollView>
+              <Text style={web.label}>Kỹ năng</Text>
+              <Text style={web.help}>Hồ sơ phải có tất cả kỹ năng đã chọn.</Text>
+              <View style={web.skillOptions}>{SKILL_OPTIONS.map((skill) => {
+                const selected = skills.includes(skill);
+                return <TouchableOpacity key={skill} accessibilityRole="checkbox" accessibilityState={{ checked: selected }} onPress={() => resetAndFetch({ skills: selected ? skills.filter((value) => value !== skill) : [...skills, skill] })} style={[web.skillOption, selected && web.selected]}><Text style={[web.optionText, selected && web.actionText]}>{selected ? '✓ ' : ''}{skill}</Text></TouchableOpacity>;
+              })}</View>
+              <TouchableOpacity accessibilityRole="checkbox" accessibilityState={{ checked: openToWork }} style={[web.availableOption, openToWork && web.selected]} onPress={handleToggleOpenToWork}><Ionicons name={openToWork ? 'checkbox' : 'square-outline'} size={22} color="#4F46E5" /><Text style={web.optionText}>Sẵn sàng làm việc</Text></TouchableOpacity>
+              <TouchableOpacity accessibilityRole="button" disabled={!hasActiveFilter && !search} onPress={handleClearAll} style={web.secondaryButton}><Ionicons name="close-circle-outline" size={18} color="#4F46E5" /><Text style={web.actionText}>Xoá từ khoá và bộ lọc</Text></TouchableOpacity>
+            </ScrollView>
+            <View style={web.results}>
+              <View style={web.resultHeading}><Text accessibilityRole="header" style={web.panelTitle}>Kết quả tìm kiếm</Text><Text accessibilityLiveRegion="polite" style={web.help}>{total == null ? (loading ? 'Đang tải…' : 'Chưa có số liệu') : total + ' hồ sơ phù hợp'}</Text></View>
+              {appliedSearchRef.current ? <Text style={web.query}>Từ khoá: “{appliedSearchRef.current}”</Text> : null}
+              {error ? <View style={web.error}><Text accessibilityRole="alert" style={web.errorText}>{error}</Text><TouchableOpacity accessibilityRole="button" disabled={loading || refreshing || loadingMore} onPress={retryWeb} style={web.secondaryButton}><Text style={web.actionText}>Thử lại</Text></TouchableOpacity></View> : null}
+              {loading ? <View style={web.empty}><ActivityIndicator size="large" color="#4F46E5" /><Text style={web.subtitle}>Đang tìm ứng viên…</Text></View> : (
+                <FlatList
+                  data={candidates}
+                  keyExtractor={(item) => String(item.id)}
+                  renderItem={renderCandidate}
+                  contentContainerStyle={web.resultList}
+                  ListEmptyComponent={!error ? <View style={web.empty}><Ionicons name="people-outline" size={44} color="#818CF8" /><Text style={web.panelTitle}>Không tìm thấy ứng viên</Text><Text style={web.subtitle}>Thử thay đổi từ khoá hoặc giảm số điều kiện lọc.</Text>{hasActiveFilter && <TouchableOpacity accessibilityRole="button" style={web.secondaryButton} onPress={handleClearAll}><Text style={web.actionText}>Xoá bộ lọc</Text></TouchableOpacity>}</View> : null}
+                  ListFooterComponent={loadingMore ? <ActivityIndicator color="#4F46E5" style={web.loader} /> : hasNext ? <TouchableOpacity accessibilityRole="button" disabled={refreshing || !!error} onPress={handleLoadMore} style={web.secondaryButton}><Text style={web.actionText}>Tải thêm ứng viên</Text><Ionicons name="chevron-down" size={17} color="#4F46E5" /></TouchableOpacity> : candidates.length > 0 ? <Text style={web.endText}>Đã hiển thị toàn bộ kết quả</Text> : null}
+                />
+              )}
+            </View>
+          </View>
+        </View>
+      </View>
+    );
+  }
 
   return (
     <View style={styles.container}>
@@ -638,4 +737,27 @@ const styles = StyleSheet.create({
   },
   optionLabel: { fontSize: 15, color: '#374151' },
   optionLabelActive: { color: '#4F46E5', fontWeight: '600' },
+});
+
+// Web presentation only. Native retains the original chips, picker and FlatList.
+const web = StyleSheet.create({
+  page: { flex: 1, backgroundColor: '#F4F6FB' },
+  shell: { flex: 1, width: '100%', maxWidth: webLayout.dashboard, alignSelf: 'center', padding: webLayout.gutter, minHeight: 0 },
+  compact: { padding: 14 },
+  header: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 14, marginBottom: 24 },
+  heading: { flex: 1, minWidth: 220 }, eyebrow: { fontSize: 10, letterSpacing: 1.2, fontWeight: '700', color: '#64748B', marginBottom: 8 },
+  title: { fontSize: 28, fontWeight: '800', color: '#17223B' }, subtitle: { fontSize: 14, lineHeight: 22, color: '#64748B', marginTop: 7 },
+  searchRow: { flexDirection: 'row', alignItems: 'center', gap: 10, borderWidth: 1, borderColor: '#E2E8F0', backgroundColor: '#fff', borderRadius: 14, padding: 10, marginBottom: 22 },
+  searchInput: { flex: 1, minWidth: 0, paddingVertical: 12, fontSize: 15, color: '#17223B' },
+  primary: { minHeight: 44, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 16, borderRadius: 10, backgroundColor: '#4F46E5' }, primaryText: { color: '#fff', fontSize: 13, fontWeight: '700' },
+  secondaryButton: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, minHeight: 44, paddingHorizontal: 10 }, actionText: { color: '#4F46E5', fontSize: 13, fontWeight: '600' },
+  body: { flex: 1, flexDirection: 'row', gap: 24, minHeight: 0 }, stacked: { flexDirection: 'column' },
+  filters: { width: 270, flexGrow: 0, flexShrink: 0, borderWidth: 1, borderColor: '#E2E8F0', borderRadius: 16, backgroundColor: '#fff' }, filtersNarrow: { width: '100%', maxHeight: 260, flexShrink: 1 },
+  filterContent: { padding: 18 }, filterHeading: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 20 }, panelTitle: { fontSize: 16, fontWeight: '700', color: '#17223B' },
+  label: { fontSize: 14, fontWeight: '600', color: '#334155', marginBottom: 8 }, help: { fontSize: 12, color: '#64748B', lineHeight: 19 },
+  cityList: { maxHeight: 190, marginBottom: 20 }, cityOption: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8, minHeight: 44, paddingHorizontal: 10, borderRadius: 8 }, optionText: { flexShrink: 1, fontSize: 13, color: '#475569' }, selected: { backgroundColor: '#EEF2FF' },
+  skillOptions: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 10, marginBottom: 20 }, skillOption: { minHeight: 40, justifyContent: 'center', paddingHorizontal: 10, borderRadius: 8, borderWidth: 1, borderColor: '#E2E8F0' }, availableOption: { minHeight: 48, flexDirection: 'row', alignItems: 'center', gap: 10, padding: 8, borderRadius: 10, marginBottom: 12 },
+  results: { flex: 1, minWidth: 0, minHeight: 150 }, resultHeading: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 14 }, query: { color: '#64748B', fontSize: 13, marginBottom: 14 }, resultList: { paddingBottom: 28 },
+  candidateCard: { padding: 22, borderWidth: 1, borderColor: '#E2E8F0', shadowOpacity: 0, elevation: 0 }, compactCard: { padding: 16 }, candidateName: { fontSize: 17, lineHeight: 24 }, secondary: { fontSize: 14, color: '#64748B', lineHeight: 22 }, nameRow: { flexWrap: 'wrap' },
+  error: { backgroundColor: '#FEF2F2', padding: 14, borderRadius: 12, marginBottom: 14 }, errorText: { color: '#B91C1C', fontSize: 13, lineHeight: 20 }, empty: { minHeight: 200, alignItems: 'center', justifyContent: 'center', gap: 14, padding: 20 }, loader: { marginVertical: 20 }, endText: { color: '#64748B', fontSize: 12, textAlign: 'center', paddingVertical: 16 },
 });

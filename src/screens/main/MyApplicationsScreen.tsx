@@ -28,6 +28,8 @@ import {
   TouchableOpacity,
   RefreshControl,
   Image,
+  Platform,
+  useWindowDimensions,
 } from 'react-native';
 import { useNavigation, useFocusEffect } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
@@ -36,6 +38,9 @@ import { getMyApplications } from '@/services/applicationService';
 import { storage } from '@/services/storage';
 import { Ionicons } from '@expo/vector-icons';
 import { formatAppliedAt } from '@/utils/format';
+
+import { webLayout } from '@/config/layout';
+const isWeb = Platform.OS === 'web';
 
 type MyAppNav = NativeStackNavigationProp<RootStackParamList, 'MyApplications'>;
 
@@ -69,6 +74,12 @@ const JOB_FILTERS: { label: string; value: string | null }[] = [
 
 export default function MyApplicationsScreen() {
   const navigation = useNavigation<MyAppNav>();
+  const { width } = useWindowDimensions();
+  const wide = isWeb && width >= webLayout.desktop;
+  const requestId = useRef(0);
+  const pending = useRef(false);
+  const [failedLogos, setFailedLogos] = useState<Record<string, boolean>>({});
+  const [failedPage, setFailedPage] = useState<number | null>(null);
 
   // ---- State: dữ liệu ----
   const [applications, setApplications] = useState<ApplicationResponse[]>([]);
@@ -105,6 +116,10 @@ export default function MyApplicationsScreen() {
    * (dependency), khiến useFocusEffect chạy lại và tải trang đầu với filter mới.
    */
   const fetchPage = useCallback(async (page: number, mode: 'initial' | 'refresh' | 'append') => {
+    if (mode === 'append' && pending.current) return;
+    const id = ++requestId.current;
+    pending.current = true;
+    setFailedPage(null);
     if (mode === 'append') setLoadingMore(true);
     else if (mode === 'refresh') setRefreshing(true);
     else setLoading(true);
@@ -119,18 +134,25 @@ export default function MyApplicationsScreen() {
 
       // ⚠️ Guard chống race condition: nếu user đã đổi filter trong lúc
       // request này đang bay, response là STALE → bỏ qua, không ghi đè list.
-      if (jobFilterRef.current !== jobFilter) return;
+      if (id !== requestId.current || jobFilterRef.current !== jobFilter) return;
 
-      setApplications((prev) => (mode === 'append' ? [...prev, ...result.items] : result.items));
+      setApplications((prev) => (mode === 'append' ? [...prev, ...result.items.filter(item => !prev.some(old => old.id === item.id))] : result.items));
       pageRef.current = page;
       setHasNext(result.hasNext);
     } catch (err: any) {
-      if (jobFilterRef.current !== jobFilter) return; // stale error cũng bỏ qua
+      if (id !== requestId.current || jobFilterRef.current !== jobFilter) return;
+      if (isWeb && [401, 403, 404].includes(err.response?.status)) {
+        setApplications([]);
+        pageRef.current = 0;
+        setHasNext(false);
+      }
+      setFailedPage(page);
       setError(err.response?.data?.message || 'Không thể tải danh sách việc đã ứng tuyển');
     } finally {
       // Chỉ reset cờ loading nếu vẫn còn là filter hiện tại — nếu đã đổi
       // filter, để request mới (đang chạy) tự quản lý cờ của nó.
-      if (jobFilterRef.current === jobFilter) {
+      if (id === requestId.current && jobFilterRef.current === jobFilter) {
+        pending.current = false;
         setLoading(false);
         setRefreshing(false);
         setLoadingMore(false);
@@ -143,8 +165,10 @@ export default function MyApplicationsScreen() {
   // ApplyJobScreen rồi quay lại → tự refetch để list có đơn mới.
   useFocusEffect(
     React.useCallback(() => {
+      let active = true;
       storage.getUser().then((u) => {
-        const emp = u?.roles?.[0]?.name === 'USER';
+        if (!active) return;
+        const emp = u?.roles?.some(role => role.name === 'USER') ?? false;
         setIsEmployee(emp);
         setRoleChecked(true);
         if (emp) {
@@ -157,7 +181,18 @@ export default function MyApplicationsScreen() {
           pageRef.current = 0;
           setHasNext(false);
         }
+      }).catch(() => {
+        if (!active) return;
+        setRoleChecked(true);
+        setIsEmployee(false);
+        setApplications([]);
+        setLoading(false);
       });
+      return () => {
+        active = false;
+        requestId.current += 1;
+        pending.current = false;
+      };
     }, [fetchPage]),
   );
 
@@ -173,6 +208,12 @@ export default function MyApplicationsScreen() {
     //   - setLoading(true): tránh flash empty state 1 khung hình
     //   - jobFilterRef.current = value: request cũ của filter trước đó
     //     trả về sau sẽ bị fetchPage loại bỏ (guard stale)
+    requestId.current += 1;
+    pending.current = false;
+    setError('');
+    setFailedPage(null);
+    setLoadingMore(false);
+    setRefreshing(false);
     setLoading(true);
     setApplications([]);
     setHasNext(false);
@@ -183,7 +224,7 @@ export default function MyApplicationsScreen() {
 
   // ---- Handler: cuộn tới cuối → load trang kế ----
   const handleLoadMore = () => {
-    if (!hasNext || loadingMore || loading || refreshing) return;
+    if (!hasNext || loadingMore || loading || refreshing || pending.current || error) return;
     fetchPage(pageRef.current + 1, 'append');
   };
 
@@ -201,14 +242,17 @@ export default function MyApplicationsScreen() {
 
     return (
       <TouchableOpacity
-        style={styles.appCard}
+        accessibilityRole="button"
+        accessibilityLabel={`Xem việc làm ${item.jobTitle} tại ${item.companyName}`}
+        style={[styles.appCard, isWeb && web.card, wide && web.cardWide]}
         activeOpacity={0.7}
         onPress={() => navigation.navigate('JobDetailUser', { jobId: item.jobId })}
       >
-        <View style={styles.cardHeader}>
+        <View style={[styles.cardHeader, wide && web.cardHeading]}>
           {/* Logo công ty — ảnh thật nếu có, ngược lại ô chữ cái đầu */}
-          {item.companyLogoUrl ? (
-            <Image source={{ uri: item.companyLogoUrl }} style={styles.logoImage} />
+          {item.companyLogoUrl && !failedLogos[item.companyLogoUrl] ? (
+            <Image source={{ uri: item.companyLogoUrl }} style={styles.logoImage}
+              onError={() => { if (item.companyLogoUrl) setFailedLogos(prev => ({ ...prev, [item.companyLogoUrl!]: true })); }} />
           ) : (
             <View style={styles.logoWrap}>
               <Text style={styles.logoText} numberOfLines={1}>
@@ -217,33 +261,51 @@ export default function MyApplicationsScreen() {
             </View>
           )}
           <View style={styles.cardInfo}>
-            <Text style={styles.jobTitle} numberOfLines={2}>{item.jobTitle}</Text>
-            <Text style={styles.companyName} numberOfLines={1}>{item.companyName}</Text>
+            <Text style={styles.jobTitle} numberOfLines={isWeb ? undefined : 2}>{item.jobTitle}</Text>
+            <Text style={styles.companyName} numberOfLines={isWeb ? undefined : 1}>{item.companyName}</Text>
           </View>
         </View>
 
-        <View style={styles.cardFooter}>
+        <View style={[styles.cardFooter, wide && web.cardStatus]}>
           {/* Badge trạng thái ĐƠN (chờ duyệt / đang xem xét / ...) */}
           <View style={[styles.statusBadge, { backgroundColor: statusMeta.bg }]}>
-            <Text style={[styles.statusBadgeText, { color: statusMeta.text }]}>{statusMeta.label}</Text>
+            <Text style={[styles.statusBadgeText, { color: statusMeta.text }]}>{isWeb ? 'Đơn · ' : ''}{statusMeta.label}</Text>
           </View>
           {/* Badge trạng thái JOB (đang tuyển / hết hạn / đã đóng) */}
           <View style={[styles.statusBadge, { backgroundColor: jobStatusMeta.bg }]}>
-            <Text style={[styles.statusBadgeText, { color: jobStatusMeta.text }]}>{jobStatusMeta.label}</Text>
+            <Text style={[styles.statusBadgeText, { color: jobStatusMeta.text }]}>{isWeb ? 'Tin · ' : ''}{jobStatusMeta.label}</Text>
           </View>
-          <View style={styles.metaItem}>
+          <View style={[styles.metaItem, isWeb && web.meta]}>
             <Ionicons name="time-outline" size={13} color="#9CA3AF" />
-            <Text style={styles.metaText}>Ứng tuyển lúc {formatAppliedAt(item.appliedAt)}</Text>
+            <Text style={[styles.metaText, isWeb && web.metaText]}>Ứng tuyển lúc {formatAppliedAt(item.appliedAt)}</Text>
           </View>
         </View>
       </TouchableOpacity>
     );
   };
 
+  const retry = () => {
+    const page = failedPage ?? 0;
+    void fetchPage(page, page > 0 ? 'append' : 'refresh');
+  };
+
   return (
-    <View style={styles.container}>
+    <View style={[styles.container, isWeb && web.page]}>
       {/* ===== Header: nút back + title ===== */}
-      <View style={styles.header}>
+      {isWeb ? (
+        <View style={web.header}>
+          <TouchableOpacity accessibilityRole="button" accessibilityLabel="Quay lại" style={web.action}
+            onPress={() => navigation.canGoBack() ? navigation.goBack() : navigation.navigate('Search', { initialMode: 'job' })}>
+            <Ionicons name="arrow-back" size={22} color="#4F46E5" />
+          </TouchableOpacity>
+          <Text accessibilityRole="header" style={web.title}>Đơn đã ứng tuyển</Text>
+          {roleChecked && isEmployee && <TouchableOpacity accessibilityRole="button" disabled={loading || refreshing}
+            style={web.action} onPress={() => fetchPage(0, 'refresh')}>
+            {refreshing || loading ? <ActivityIndicator color="#4F46E5" /> : <Ionicons name="refresh-outline" size={20} color="#4F46E5" />}
+            <Text style={web.actionText}>Làm mới</Text>
+          </TouchableOpacity>}
+        </View>
+      ) : <View style={styles.header}>
         <TouchableOpacity
           style={styles.backButton}
           onPress={() => navigation.goBack()}
@@ -254,18 +316,21 @@ export default function MyApplicationsScreen() {
         <Text style={styles.headerTitle}>Việc làm đã ứng tuyển</Text>
         {/* Spacer cân xứng với nút back bên trái để title nằm giữa */}
         <View style={styles.backButton} />
-      </View>
+      </View>}
 
       {/* ===== Filter chips: Tất cả / Đang tuyển / Hết hạn =====
           Chỉ hiện cho role USER (COMPANY không vào được màn này).
           Chọn chip → gửi jobStatus lên BE, lọc ở DB (phân trang chính xác). */}
       {roleChecked && isEmployee && (
-        <View style={styles.filterRow}>
+        <View style={[styles.filterRow, isWeb && web.filters]}>
+          {isWeb && <Text style={web.filterLabel}>Trạng thái tin tuyển dụng</Text>}
           {JOB_FILTERS.map((f) => {
             const active = jobFilter === f.value;
             return (
               <TouchableOpacity
                 key={f.label}
+                accessibilityRole="button"
+                accessibilityState={{ selected: active }}
                 style={[styles.filterChip, active && styles.filterChipActive]}
                 onPress={() => handleChangeFilter(f.value)}
                 activeOpacity={0.7}
@@ -310,8 +375,11 @@ export default function MyApplicationsScreen() {
             <Ionicons name="filter-outline" size={64} color="#E5E7EB" />
             <Text style={styles.emptyTitle}>Không có việc làm trong bộ lọc này</Text>
             <Text style={styles.emptySubtext}>
-              Không có đơn ứng tuyển nào ở trạng thái "{JOB_FILTERS.find((f) => f.value === jobFilter)?.label}".
+              Không có đơn ứng tuyển nào cho tin tuyển dụng ở trạng thái "{JOB_FILTERS.find((f) => f.value === jobFilter)?.label}".
             </Text>
+            {isWeb && <TouchableOpacity accessibilityRole="button" style={styles.retryButton} onPress={() => handleChangeFilter(null)}>
+              <Text style={styles.retryText}>Xem tất cả đơn</Text>
+            </TouchableOpacity>}
           </View>
         ) : (
           <View style={styles.centerBox}>
@@ -320,6 +388,10 @@ export default function MyApplicationsScreen() {
             <Text style={styles.emptySubtext}>
               Tìm việc làm phù hợp và bấm nút "Ứng tuyển ngay" để bắt đầu.
             </Text>
+            {isWeb && <TouchableOpacity accessibilityRole="button" style={styles.retryButton}
+              onPress={() => navigation.navigate('Search', { initialMode: 'job' })}>
+              <Text style={styles.retryText}>Tìm việc làm</Text>
+            </TouchableOpacity>}
           </View>
         )
       ) : (
@@ -327,23 +399,36 @@ export default function MyApplicationsScreen() {
           data={applications}
           keyExtractor={(item) => String(item.id)}
           renderItem={renderApplication}
-          contentContainerStyle={styles.listContent}
-          showsVerticalScrollIndicator={false}
-          refreshControl={
+          contentContainerStyle={[styles.listContent, isWeb && web.list]}
+          showsVerticalScrollIndicator={isWeb}
+          refreshControl={isWeb ? undefined : (
             <RefreshControl
               refreshing={refreshing}
               onRefresh={() => fetchPage(0, 'refresh')}
               colors={['#4F46E5']}
               tintColor="#4F46E5"
             />
-          }
-          onEndReached={handleLoadMore}
+          )}
+          onEndReached={isWeb ? undefined : handleLoadMore}
           onEndReachedThreshold={0.4}
+          ListHeaderComponent={isWeb && error ? (
+            <View style={web.errorBox}>
+              <Text accessibilityRole="alert" style={web.error}>{error}</Text>
+              <TouchableOpacity accessibilityRole="button" disabled={loadingMore || refreshing} style={web.action} onPress={retry}>
+                <Text style={web.actionText}>Thử lại</Text>
+              </TouchableOpacity>
+            </View>
+          ) : null}
           ListFooterComponent={
             loadingMore ? (
               <ActivityIndicator style={styles.footerLoader} color="#4F46E5" />
             ) : !hasNext && applications.length > 0 ? (
               <Text style={styles.endText}>Đã hiển thị toàn bộ đơn ứng tuyển</Text>
+            ) : isWeb && hasNext && !error ? (
+              <TouchableOpacity accessibilityRole="button" style={web.more} onPress={handleLoadMore}
+                disabled={loading || refreshing}>
+                <Text style={web.actionText}>Tải thêm đơn ứng tuyển</Text>
+              </TouchableOpacity>
             ) : null
           }
         />
@@ -475,4 +560,24 @@ const styles = StyleSheet.create({
     fontSize: 13,
     marginVertical: 16,
   },
+});
+
+const web = StyleSheet.create({
+  page: { backgroundColor: '#F4F6FB' },
+  header: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 12, padding: 16, backgroundColor: '#fff' },
+  title: { flex: 1, minWidth: 170, fontSize: 22, fontWeight: '700', color: '#17223B' },
+  action: { minWidth: 44, minHeight: 44, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 },
+  actionText: { color: '#4F46E5', fontWeight: '600', fontSize: 14 },
+  filters: { width: '100%', maxWidth: webLayout.list, alignSelf: 'center', flexWrap: 'wrap', alignItems: 'center', paddingBottom: 12 },
+  filterLabel: { width: '100%', color: '#64748B', fontSize: 13, marginBottom: 4 },
+  list: { width: '100%', maxWidth: webLayout.list, alignSelf: 'center' },
+  card: { borderWidth: 1, borderColor: '#E2E8F0', padding: 20, shadowOpacity: 0, elevation: 0 },
+  cardWide: { flexDirection: 'row', alignItems: 'center', gap: 24 },
+  cardHeading: { flex: 1, minWidth: 0 },
+  cardStatus: { width: 340, marginTop: 0, paddingTop: 0, borderTopWidth: 0 },
+  meta: { maxWidth: '100%', flexShrink: 1 },
+  metaText: { flexShrink: 1, lineHeight: 20 },
+  more: { minHeight: 48, alignItems: 'center', justifyContent: 'center', marginVertical: 12 },
+  errorBox: { padding: 12, backgroundColor: '#FEF2F2', borderRadius: 12, marginBottom: 16 },
+  error: { color: '#B91C1C', lineHeight: 21 },
 });

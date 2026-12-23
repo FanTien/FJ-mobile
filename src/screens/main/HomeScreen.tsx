@@ -39,6 +39,7 @@ import { getUnreadCount } from '@/services/notificationService';
 import { formatAppliedAt } from '@/utils/format';
 import { Ionicons } from '@expo/vector-icons';
 import EmployerWebDashboard from './EmployerWebDashboard';
+import JobSeekerWebHome from './JobSeekerWebHome';
 
 // HomeScreen nằm trong Tab (HomeTab) nhưng navigate tới CẢ màn Tab lẫn màn
 // Stack (MyApplications, FollowedCompanies...) → cần CompositeNavigationProp
@@ -96,6 +97,9 @@ export default function HomeScreen() {
   const [userCounts, setUserCounts] = useState<{ applied: number; saved: number }>({ applied: 0, saved: 0 });
 
   const [refreshing, setRefreshing] = useState(false);
+  const [webCounts, setWebCounts] = useState<{ applied: number | null; saved: number | null }>({ applied: null, saved: null });
+  const [countsLoading, setCountsLoading] = useState(true);
+  const [countsError, setCountsError] = useState(false);
 
   // ---- State: số thông báo chưa đọc (badge trên icon chuông) ----
   // GET /api/v1/notifications/unread-count — cả USER lẫn COMPANY đều có.
@@ -134,6 +138,7 @@ export default function HomeScreen() {
   // nên chỉ gọi khi chắc chắn là USER (user đã load + !isCompany).
   const fetchUserCounts = useCallback(async (isRefresh = false) => {
     if (isRefresh) setRefreshing(true);
+    if (Platform.OS === 'web') { setCountsLoading(true); setCountsError(false); }
 
     try {
       // Promise.allSettled: 1 API lỗi không làm hỏng cái còn lại
@@ -142,12 +147,20 @@ export default function HomeScreen() {
         getSavedJobs({ page: 0, size: 1 }),
       ]);
 
+      if (Platform.OS === 'web') {
+        setCountsError(appliedRes.status === 'rejected' || savedRes.status === 'rejected');
+        setWebCounts((previous) => ({
+          applied: appliedRes.status === 'fulfilled' ? appliedRes.value.totalItems : previous.applied,
+          saved: savedRes.status === 'fulfilled' ? savedRes.value.totalItems : previous.saved,
+        }));
+      }
       setUserCounts({
         applied: appliedRes.status === 'fulfilled' ? appliedRes.value.totalItems : 0,
         saved: savedRes.status === 'fulfilled' ? savedRes.value.totalItems : 0,
       });
     } finally {
       setRefreshing(false);
+      if (Platform.OS === 'web') setCountsLoading(false);
     }
   }, []);
 
@@ -213,6 +226,22 @@ export default function HomeScreen() {
         onApplicant={(applicationId) => navigation.navigate('ApplicantDetail', { applicationId })}
       />
     );
+  }
+
+  if (Platform.OS === 'web' && !user) return <View style={[styles.container, { alignItems: 'center', justifyContent: 'center' }]}><ActivityIndicator color="#4F46E5" /></View>;
+  if (Platform.OS === 'web' && user?.roles?.some((role) => role.name === 'USER') && !isCompany) {
+    return <JobSeekerWebHome
+      username={user.username} applied={webCounts.applied} saved={webCounts.saved}
+      loading={countsLoading} error={countsError} unreadCount={unreadCount}
+      onRefresh={() => { if (!countsLoading) { fetchUserCounts(true); fetchUnread(); } }}
+      onSearch={() => navigation.navigate('Search', { initialMode: 'job' })}
+      onCompanies={() => navigation.navigate('Search', { initialMode: 'company' })}
+      onApplied={() => navigation.navigate('MyApplications')}
+      onSaved={() => navigation.navigate('Saved')}
+      onFollowing={() => navigation.navigate('FollowedCompanies')}
+      onProfile={() => navigation.navigate('EmployeeProfile')}
+      onNotifications={() => navigation.navigate('Notification')}
+    />;
   }
 
   return (

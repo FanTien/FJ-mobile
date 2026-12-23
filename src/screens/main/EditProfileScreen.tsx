@@ -1,5 +1,5 @@
 import { Alert } from '@/utils/feedback';
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   View,
   Text,
@@ -12,6 +12,7 @@ import {
   KeyboardAvoidingView,
   Platform,
   Image,
+  useWindowDimensions,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useNavigation } from '@react-navigation/native';
@@ -23,6 +24,10 @@ import { Ionicons } from '@expo/vector-icons';
 // expo-image-picker: cho phép chọn ảnh từ thư viện hoặc chụp từ camera.
 // Được cài qua `npx expo install expo-image-picker` (tương thích Expo 54).
 import * as ImagePicker from 'expo-image-picker';
+
+import { webLayout } from '@/config/layout';
+import { CITIES, getCityLabel } from '@/constants/cities';
+const isWeb = Platform.OS === 'web';
 
 type EditProfileNav = NativeStackNavigationProp<RootStackParamList, 'EditProfile'>;
 
@@ -39,6 +44,22 @@ const GENDERS = [
 export default function EditProfileScreen() {
   const navigation = useNavigation<EditProfileNav>();
   const insets = useSafeAreaInsets();
+  const { width } = useWindowDimensions();
+  const wide = isWeb && width >= webLayout.desktop;
+  const requestId = useRef(0);
+  const scrollRef = useRef<ScrollView>(null);
+  const saveLock = useRef(false);
+  const avatarLock = useRef(false);
+  const [pickingAvatar, setPickingAvatar] = useState(false);
+  const [failedAvatar, setFailedAvatar] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState('');
+  const [saveError, setSaveError] = useState('');
+  const [avatarError, setAvatarError] = useState('');
+  const [originalDob, setOriginalDob] = useState<string | null>(null);
+  const back = () => {
+    if (navigation.canGoBack()) navigation.goBack();
+    else navigation.replace('EmployeeProfile');
+  };
 
   // Loading state
   const [initialLoading, setInitialLoading] = useState(true);
@@ -65,8 +86,13 @@ export default function EditProfileScreen() {
 
   // Load profile để pre-fill form
   const loadProfile = useCallback(async () => {
+    const id = ++requestId.current;
+    setInitialLoading(true);
+    setLoadError('');
     try {
       const profile = await getMyProfile();
+      if (id !== requestId.current) return;
+      setOriginalDob(profile.dateOfBirth ?? null);
       setAvatarUrl(profile.avatarUrl ?? null);
       setTitle(profile.title ?? '');
       setPhone(profile.phone ?? '');
@@ -84,15 +110,20 @@ export default function EditProfileScreen() {
       setIsPublic(profile.isPublic ?? true);
       setIsOpenToWork(profile.isOpenToWork ?? false);
     } catch (err: any) {
-      Alert.alert('Lỗi', 'Không thể tải thông tin hồ sơ');
-      navigation.goBack();
+      if (id !== requestId.current) return;
+      if (isWeb) setLoadError(err.response?.data?.message || 'Không thể tải thông tin hồ sơ.');
+      else {
+        Alert.alert('Lỗi', 'Không thể tải thông tin hồ sơ');
+        navigation.goBack();
+      }
     } finally {
-      setInitialLoading(false);
+      if (id === requestId.current) setInitialLoading(false);
     }
   }, [navigation]);
 
   useEffect(() => {
-    loadProfile();
+    void loadProfile();
+    return () => { requestId.current += 1; };
   }, [loadProfile]);
 
   // ============================================================
@@ -105,6 +136,10 @@ export default function EditProfileScreen() {
    * (có avatarUrl đã cập nhật) → cập nhật lại state để hiển thị.
    */
   const handlePickAvatar = async (source: 'library' | 'camera') => {
+    if (avatarLock.current || saveLock.current || initialLoading || loadError) return;
+    avatarLock.current = true;
+    setPickingAvatar(true);
+    setAvatarError('');
     // Lưu avatar hiện tại để restore nếu upload thất bại.
     // Khai báo ngoài try vì catch cần truy cập.
     const previousAvatar = avatarUrl;
@@ -148,6 +183,14 @@ export default function EditProfileScreen() {
       if (result.canceled || !result.assets?.length) return;
 
       const asset = result.assets[0];
+      if (isWeb && (!asset.file?.size || !['image/jpeg', 'image/png', 'image/webp'].includes(asset.file.type))) {
+        setAvatarError('Vui lòng chọn ảnh JPG, PNG hoặc WebP có nội dung.');
+        return;
+      }
+      if (isWeb && asset.file!.size > 10 * 1024 * 1024) {
+        setAvatarError('Ảnh tối đa 10MB. Vui lòng chọn ảnh khác.');
+        return;
+      }
 
       // Hiển thị preview local ngay lập tức (trước khi upload xong)
       setAvatarUrl(asset.uri);
@@ -169,8 +212,11 @@ export default function EditProfileScreen() {
       setAvatarUrl(previousAvatar);
       const message =
         err.response?.data?.message || err.message || 'Không thể tải ảnh lên. Vui lòng thử lại.';
-      Alert.alert('Lỗi', message);
+      if (isWeb) setAvatarError(message);
+      else Alert.alert('Lỗi', message);
     } finally {
+      avatarLock.current = false;
+      setPickingAvatar(false);
       setUploadingAvatar(false);
     }
   };
@@ -193,33 +239,60 @@ export default function EditProfileScreen() {
 
   // Validate & Save
   const handleSave = async () => {
+    if (saveLock.current || avatarLock.current || initialLoading || loadError) return;
+    setSaveError('');
+    const fail = (message: string) => {
+      if (isWeb) {
+        setSaveError(message);
+        scrollRef.current?.scrollTo({ y: 0, animated: true });
+      }
+      else Alert.alert('Lỗi', message);
+    };
     // Auto-convert display date → API format trước khi lưu
     const finalDob = displayDate ? convertDisplayToApiDate(displayDate) : null;
     if (displayDate && !finalDob) {
-      Alert.alert('Lỗi', 'Ngày sinh không hợp lệ. Vui lòng nhập đủ ngày/tháng/năm.');
+      fail('Ngày sinh không hợp lệ. Vui lòng nhập ngày/tháng/năm có thật.');
       return;
     }
 
+    if (isWeb && originalDob && !displayDate) {
+      fail('Hiện chưa thể xóa ngày sinh đã lưu. Vui lòng nhập lại ngày sinh.');
+      return;
+    }
+    if (isWeb) {
+      for (const [label, value] of [['GitHub', githubUrl], ['LinkedIn', linkedinUrl], ['Portfolio', portfolioUrl], ['CV', cvUrl]]) {
+        if (!value.trim()) continue;
+        try {
+          const url = new URL(value.trim());
+          if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error();
+        } catch { fail(`Liên kết ${label} cần có http:// hoặc https:// và địa chỉ hợp lệ.`); return; }
+      }
+    }
+    saveLock.current = true;
     setSaving(true);
 
     const request: UpdateEmployeeRequest = {
-      title: title.trim() || null,
-      phone: phone.trim() || null,
+      title: isWeb ? title.trim() : title.trim() || null,
+      phone: isWeb ? phone.trim() : phone.trim() || null,
       dateOfBirth: finalDob,
       gender: gender,
-      city: city.trim() || null,
-      address: address.trim() || null,
-      bio: bio.trim() || null,
-      githubUrl: githubUrl.trim() || null,
-      linkedinUrl: linkedinUrl.trim() || null,
-      portfolioUrl: portfolioUrl.trim() || null,
-      cvUrl: cvUrl.trim() || null,
+      city: isWeb ? city.trim() : city.trim() || null,
+      address: isWeb ? address.trim() : address.trim() || null,
+      bio: isWeb ? bio.trim() : bio.trim() || null,
+      githubUrl: isWeb ? githubUrl.trim() : githubUrl.trim() || null,
+      linkedinUrl: isWeb ? linkedinUrl.trim() : linkedinUrl.trim() || null,
+      portfolioUrl: isWeb ? portfolioUrl.trim() : portfolioUrl.trim() || null,
+      cvUrl: isWeb ? cvUrl.trim() : cvUrl.trim() || null,
       isPublic,
       isOpenToWork,
     };
 
     try {
       await updateProfile(request);
+      if (isWeb) {
+        navigation.popTo('EmployeeProfile', { updatedAt: Date.now() });
+        return;
+      }
       // Quay về EmployeeProfileScreen kèm param updatedAt (timestamp) để
       // EmployeeProfileScreen biết data đã đổi → refetch chắc chắn.
       // ⚠️ DÙNG popTo() THAY VÌ navigate(): React Navigation v7 đã đổi hành vi —
@@ -237,16 +310,33 @@ export default function EditProfileScreen() {
       ]);
     } catch (err: any) {
       const message = err.response?.data?.message || 'Có lỗi xảy ra, vui lòng thử lại';
-      Alert.alert('Lỗi', message);
+      fail(message);
     } finally {
+      saveLock.current = false;
       setSaving(false);
     }
   };
 
+  const busy = saving || uploadingAvatar || pickingAvatar;
+  const webHeader = (
+    <View style={web.header}>
+      <TouchableOpacity accessibilityRole="button" accessibilityLabel="Quay lại" style={web.action} disabled={busy} onPress={back}>
+        <Ionicons name="arrow-back" size={24} color="#4F46E5" />
+      </TouchableOpacity>
+      <Text accessibilityRole="header" style={web.title}>Chỉnh sửa hồ sơ</Text>
+      <TouchableOpacity accessibilityRole="button" disabled={busy || initialLoading || !!loadError}
+        style={[web.save, (busy || initialLoading || !!loadError) && styles.disabled]} onPress={handleSave}>
+        {busy && <ActivityIndicator color="#fff" />}
+        <Text style={web.saveText}>{saving ? 'Đang lưu…' : uploadingAvatar ? 'Đang tải ảnh…' : pickingAvatar ? 'Đang chọn ảnh…' : 'Lưu thay đổi'}</Text>
+      </TouchableOpacity>
+    </View>
+  );
+
   // ===== Render =====
   if (initialLoading) {
     return (
-      <View style={[styles.container, { paddingTop: insets.top }]}>
+      <View style={[styles.container, { paddingTop: isWeb ? 0 : insets.top }, isWeb && web.page]}>
+        {isWeb ? webHeader : (
         <View style={styles.header}>
           <TouchableOpacity onPress={() => navigation.goBack()} style={styles.headerBtn}>
             <Ionicons name="close" size={24} color="#fff" />
@@ -254,6 +344,7 @@ export default function EditProfileScreen() {
           <Text style={styles.headerTitle}>Chỉnh sửa hồ sơ</Text>
           <View style={styles.headerBtn} />
         </View>
+        )}
         <View style={styles.loadingContainer}>
           <ActivityIndicator size="large" color="#4F46E5" />
         </View>
@@ -261,9 +352,22 @@ export default function EditProfileScreen() {
     );
   }
 
+  if (isWeb && loadError) return (
+    <View style={[styles.container, web.page]}>
+      {webHeader}
+      <View style={styles.loadingContainer}>
+        <Text accessibilityRole="alert" style={web.error}>{loadError}</Text>
+        <TouchableOpacity accessibilityRole="button" style={web.action} onPress={() => void loadProfile()}>
+          <Text style={web.link}>Thử lại</Text>
+        </TouchableOpacity>
+      </View>
+    </View>
+  );
+
   return (
-    <View style={[styles.container, { paddingTop: insets.top }]}>
+    <View style={[styles.container, { paddingTop: isWeb ? 0 : insets.top }, isWeb && web.page]}>
       {/* Header */}
+      {isWeb ? webHeader : (
       <View style={styles.header}>
         <TouchableOpacity onPress={() => navigation.goBack()} style={styles.headerBtn}>
           <Ionicons name="close" size={24} color="#fff" />
@@ -281,29 +385,36 @@ export default function EditProfileScreen() {
           )}
         </TouchableOpacity>
       </View>
+      )}
 
       <KeyboardAvoidingView
         style={{ flex: 1 }}
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       >
         <ScrollView
+          ref={scrollRef}
           style={styles.scrollView}
-          contentContainerStyle={styles.scrollContent}
-          showsVerticalScrollIndicator={false}
+          contentContainerStyle={[styles.scrollContent, isWeb && web.content]}
+          showsVerticalScrollIndicator={isWeb}
           keyboardShouldPersistTaps="handled"
         >
+          {isWeb && !!saveError && <Text accessibilityRole="alert" style={web.error}>{saveError}</Text>}
+          <View style={wide && web.columns}>
+          <View style={wide && web.side}>
           {/* ===== Avatar section — đặt ở đầu form ===== */}
-          <View style={[styles.section, styles.avatarSection]}>
+          <View style={[styles.section, styles.avatarSection, isWeb && web.section]}>
             {/* Nút bấm để đổi ảnh đại diện (cả ảnh + icon máy ảnh đều click được) */}
             <TouchableOpacity
               style={styles.avatarWrapper}
               onPress={showAvatarSourceOptions}
-              disabled={uploadingAvatar}
+              accessibilityRole="button"
+              accessibilityLabel="Đổi ảnh đại diện"
+              disabled={uploadingAvatar || pickingAvatar || saving}
               activeOpacity={0.8}
             >
               {/* Vòng tròn avatar: nếu có ảnh → hiện ảnh, ngược lại → icon người */}
-              {avatarUrl ? (
-                <Image source={{ uri: avatarUrl }} style={styles.avatarImage} />
+              {avatarUrl && failedAvatar !== avatarUrl ? (
+                <Image source={{ uri: avatarUrl }} style={styles.avatarImage} onError={() => setFailedAvatar(avatarUrl)} />
               ) : (
                 <View style={styles.avatarPlaceholder}>
                   <Ionicons name="person" size={44} color="#fff" />
@@ -325,13 +436,20 @@ export default function EditProfileScreen() {
             </Text>
           </View>
 
+          {isWeb && <Text style={web.hint}>Ảnh đại diện được lưu ngay khi chọn, kể cả khi bạn chưa bấm Lưu thay đổi. Chọn JPG, PNG hoặc WebP tối đa 10MB.</Text>}
+          {isWeb && !!avatarError && <Text accessibilityRole="alert" style={web.error}>{avatarError}</Text>}
+          </View>
+          <View style={wide && web.main}>
           {/* Thông tin cơ bản */}
-          <View style={styles.section}>
+          <View style={[styles.section, isWeb && web.section]}>
             <Text style={styles.sectionTitle}>Thông tin cơ bản</Text>
 
             <FormField label="Chức danh" icon="briefcase-outline">
               <TextInput
                 style={styles.input}
+                accessibilityLabel="Chức danh"
+                editable={!isWeb || !busy}
+                maxLength={255}
                 value={title}
                 onChangeText={setTitle}
                 placeholder="VD: Senior Java Developer"
@@ -342,6 +460,8 @@ export default function EditProfileScreen() {
             <FormField label="Số điện thoại" icon="call-outline">
               <TextInput
                 style={styles.input}
+                accessibilityLabel="Số điện thoại"
+                editable={!isWeb || !busy}
                 value={phone}
                 onChangeText={setPhone}
                 placeholder="VD: 0987654321"
@@ -353,6 +473,7 @@ export default function EditProfileScreen() {
 
             <FormField label="Ngày sinh" icon="calendar-outline">
               <DateInput
+                editable={!isWeb || !busy}
                 value={displayDate}
                 onChangeText={setDisplayDate}
               />
@@ -363,6 +484,9 @@ export default function EditProfileScreen() {
                 {GENDERS.map((g) => (
                   <TouchableOpacity
                     key={g.value}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: gender === g.value }}
+                    disabled={isWeb && busy}
                     style={[
                       styles.genderBtn,
                       gender === g.value && styles.genderBtnActive,
@@ -384,22 +508,36 @@ export default function EditProfileScreen() {
           </View>
 
           {/* Địa chỉ */}
-          <View style={styles.section}>
+          <View style={[styles.section, isWeb && web.section]}>
             <Text style={styles.sectionTitle}>Địa chỉ</Text>
 
             <FormField label="Thành phố" icon="location-outline">
+              {isWeb ? (
+                <select aria-label="Thành phố" disabled={busy} value={city} onChange={event => setCity(event.target.value)}
+                  style={{ width: '100%', minHeight: 44, padding: 12, border: '1px solid #E5E7EB', borderRadius: 10, background: '#F9FAFB', fontSize: 15 }}>
+                  <option value="">Chưa cập nhật</option>
+                  {!!city && !CITIES.some(option => option.value === city) && <option value={city}>{getCityLabel(city)}</option>}
+                  {CITIES.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+                </select>
+              ) : (
               <TextInput
                 style={styles.input}
+                accessibilityLabel="Thành phố"
+                editable={!isWeb || !busy}
                 value={city}
                 onChangeText={setCity}
                 placeholder="VD: Hồ Chí Minh"
                 placeholderTextColor="#D1D5DB"
               />
+              )}
             </FormField>
 
             <FormField label="Địa chỉ" icon="home-outline">
               <TextInput
                 style={styles.input}
+                accessibilityLabel="Địa chỉ"
+                editable={!isWeb || !busy}
+                maxLength={500}
                 value={address}
                 onChangeText={setAddress}
                 placeholder="VD: 123 Nguyễn Huệ, Quận 1"
@@ -409,12 +547,14 @@ export default function EditProfileScreen() {
           </View>
 
           {/* Giới thiệu */}
-          <View style={styles.section}>
+          <View style={[styles.section, isWeb && web.section]}>
             <Text style={styles.sectionTitle}>Giới thiệu</Text>
 
             <FormField label="Bio / Mô tả bản thân" icon="document-text-outline">
               <TextInput
                 style={[styles.input, styles.textArea]}
+                accessibilityLabel="Giới thiệu"
+                editable={!isWeb || !busy}
                 value={bio}
                 onChangeText={setBio}
                 placeholder="Viết một vài dòng giới thiệu về bản thân..."
@@ -428,12 +568,15 @@ export default function EditProfileScreen() {
           </View>
 
           {/* Liên kết */}
-          <View style={styles.section}>
+          <View style={[styles.section, isWeb && web.section]}>
             <Text style={styles.sectionTitle}>Liên kết</Text>
 
             <FormField label="GitHub URL" icon="logo-github">
               <TextInput
                 style={styles.input}
+                accessibilityLabel="GitHub"
+                editable={!isWeb || !busy}
+                maxLength={255}
                 value={githubUrl}
                 onChangeText={setGithubUrl}
                 placeholder="https://github.com/username"
@@ -446,6 +589,9 @@ export default function EditProfileScreen() {
             <FormField label="LinkedIn URL" icon="logo-linkedin">
               <TextInput
                 style={styles.input}
+                accessibilityLabel="LinkedIn"
+                editable={!isWeb || !busy}
+                maxLength={255}
                 value={linkedinUrl}
                 onChangeText={setLinkedinUrl}
                 placeholder="https://linkedin.com/in/username"
@@ -458,6 +604,9 @@ export default function EditProfileScreen() {
             <FormField label="Portfolio URL" icon="globe-outline">
               <TextInput
                 style={styles.input}
+                accessibilityLabel="Portfolio"
+                editable={!isWeb || !busy}
+                maxLength={255}
                 value={portfolioUrl}
                 onChangeText={setPortfolioUrl}
                 placeholder="https://portfolio.dev"
@@ -470,6 +619,9 @@ export default function EditProfileScreen() {
             <FormField label="CV URL" icon="document-attach-outline">
               <TextInput
                 style={styles.input}
+                accessibilityLabel="Liên kết CV"
+                editable={!isWeb || !busy}
+                maxLength={500}
                 value={cvUrl}
                 onChangeText={setCvUrl}
                 placeholder="Link đến CV của bạn"
@@ -481,13 +633,14 @@ export default function EditProfileScreen() {
           </View>
 
           {/* Cài đặt */}
-          <View style={styles.section}>
+          <View style={[styles.section, isWeb && web.section]}>
             <Text style={styles.sectionTitle}>Cài đặt</Text>
 
             <ToggleRow
               icon="eye-outline"
               label="Hồ sơ công khai"
               description="Cho phép nhà tuyển dụng tìm thấy hồ sơ của bạn"
+              disabled={isWeb && busy}
               value={isPublic}
               onValueChange={setIsPublic}
             />
@@ -498,11 +651,14 @@ export default function EditProfileScreen() {
               icon="briefcase-outline"
               label="Sẵn sàng làm việc"
               description="Hiển thị trạng thái sẵn sàng nhận việc trên hồ sơ"
+              disabled={isWeb && busy}
               value={isOpenToWork}
               onValueChange={setIsOpenToWork}
             />
           </View>
 
+          </View>
+          </View>
           {/* Bottom spacing với safe area */}
           <View style={{ height: 40 + insets.bottom }} />
         </ScrollView>
@@ -525,7 +681,9 @@ export default function EditProfileScreen() {
 function DateInput({
   value,
   onChangeText,
+  editable = true,
 }: {
+  editable?: boolean;
   value: string;
   onChangeText: (text: string) => void;
 }) {
@@ -542,6 +700,8 @@ function DateInput({
 
   return (
     <TextInput
+      accessibilityLabel="Ngày sinh, ngày/tháng/năm"
+      editable={editable}
       style={styles.dateInput}
       value={value}
       onChangeText={handleChange}
@@ -577,6 +737,9 @@ function convertDisplayToApiDate(display: string): string | null {
   if (parts.length !== 3) return null;
   const [dd, mm, yyyy] = parts;
   if (dd.length !== 2 || mm.length !== 2 || yyyy.length !== 4) return null;
+  const date = new Date(Number(yyyy), Number(mm) - 1, Number(dd));
+  if (date.getFullYear() !== Number(yyyy) || date.getMonth() !== Number(mm) - 1 ||
+      date.getDate() !== Number(dd)) return null;
   return `${yyyy}-${mm}-${dd}`;
 }
 
@@ -612,7 +775,9 @@ function ToggleRow({
   description,
   value,
   onValueChange,
+  disabled = false,
 }: {
+  disabled?: boolean;
   icon: React.ComponentProps<typeof Ionicons>['name'];
   label: string;
   description: string;
@@ -631,6 +796,8 @@ function ToggleRow({
         </View>
       </View>
       <Switch
+        accessibilityLabel={label}
+        disabled={disabled}
         value={value}
         onValueChange={onValueChange}
         trackColor={{ false: '#E5E7EB', true: '#C7D2FE' }}
@@ -647,6 +814,7 @@ function ToggleRow({
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: '#F9FAFB' },
+  disabled: { opacity: 0.5 },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -838,4 +1006,21 @@ const styles = StyleSheet.create({
     backgroundColor: '#F3F4F6',
     marginVertical: 12,
   },
+});
+
+const web = StyleSheet.create({
+  page: { backgroundColor: '#F4F6FB' },
+  header: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 12, padding: 16, backgroundColor: '#fff' },
+  title: { flex: 1, minWidth: 170, fontSize: 22, fontWeight: '700', color: '#17223B' },
+  action: { minWidth: 44, minHeight: 44, flexDirection: 'row', alignItems: 'center', justifyContent: 'center' },
+  save: { minHeight: 44, paddingHorizontal: 16, borderRadius: 10, backgroundColor: '#4F46E5', flexDirection: 'row', alignItems: 'center', gap: 8 },
+  saveText: { color: '#fff', fontWeight: '600' },
+  content: { width: '100%', maxWidth: webLayout.form, alignSelf: 'center', padding: 16 },
+  columns: { flexDirection: 'row', alignItems: 'flex-start', gap: 24 },
+  side: { width: 300, minWidth: 0 },
+  main: { flex: 1, minWidth: 0 },
+  section: { marginHorizontal: 0, marginTop: 0, marginBottom: 16, padding: 20, borderWidth: 1, borderColor: '#E2E8F0', shadowOpacity: 0, elevation: 0 },
+  hint: { color: '#64748B', lineHeight: 22, marginBottom: 16 },
+  error: { color: '#B91C1C', lineHeight: 22, padding: 12 },
+  link: { color: '#4F46E5', fontWeight: '600' },
 });

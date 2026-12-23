@@ -38,6 +38,7 @@ import {
   RefreshControl,
   Modal,
   Image,
+  useWindowDimensions,
 } from 'react-native';
 import { useNavigation, useRoute, useFocusEffect } from '@react-navigation/native';
 import type { CompositeNavigationProp, RouteProp } from '@react-navigation/native';
@@ -49,6 +50,8 @@ import { CITIES, getCityLabel } from '@/constants/cities';
 import CompanySearchScreen from '@/screens/main/CompanySearchScreen';
 import { Ionicons } from '@expo/vector-icons';
 import { formatSalary } from '@/utils/format';
+import { webLayout } from '@/config/layout';
+const isWeb = Platform.OS === 'web';
 
 // SearchScreen nằm trong Tab (MainTabParamList) nhưng navigate tới màn Stack
 // (JobDetailUser) → cần CompositeNavigationProp kết hợp cả 2 navigator.
@@ -108,6 +111,8 @@ type PickerKind = 'city' | 'seniority' | 'jobType' | 'salary' | 'sort' | null;
 
 export default function SearchScreen() {
   const navigation = useNavigation<SearchNav>();
+  const { width } = useWindowDimensions();
+  const wide = isWeb && width >= webLayout.desktop;
 
   // route.params.initialMode: khi từ Trang chủ bấm card "Công ty" → mở thẳng
   // chế độ tìm công ty (navigate('Search', { initialMode: 'company' })).
@@ -145,6 +150,10 @@ export default function SearchScreen() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
   const [picker, setPicker] = useState<PickerKind>(null);
+  const request = useRef(0);
+  const pending = useRef(false);
+  const failed = useRef<{ page: number; mode: 'initial' | 'refresh' | 'append' } | null>(null);
+  const [total, setTotal] = useState<number | null>(null);
 
   // mode: 'job' — tìm việc làm (mặc định) | 'company' — tìm công ty
   // Khi chuyển sang 'company' → render CompanySearchScreen thay toàn bộ nội dung job
@@ -173,6 +182,9 @@ export default function SearchScreen() {
    * Bộ lọc đọc từ refs (identity ổn định → useFocusEffect không double-fetch).
    */
   const fetchJobs = useCallback(async (page: number, mode: 'initial' | 'refresh' | 'append') => {
+    if (isWeb && mode === 'append' && pending.current) return;
+    const id = ++request.current; pending.current = true; failed.current = null;
+    if (isWeb) { setLoading(false); setRefreshing(false); setLoadingMore(false); }
     if (mode === 'append') setLoadingMore(true);
     else if (mode === 'refresh') setRefreshing(true);
     else setLoading(true);
@@ -192,23 +204,28 @@ export default function SearchScreen() {
       });
 
       // append: nối vào cuối list cũ; initial/refresh: thay toàn bộ
-      setJobs((prev) => (mode === 'append' ? [...prev, ...result.items] : result.items));
+      if (isWeb && id !== request.current) return;
+      setTotal(result.totalItems);
+      setJobs((prev) => (mode === 'append' ? [...prev, ...(isWeb ? result.items.filter(item => !prev.some(old => old.id === item.id)) : result.items)] : result.items));
       pageRef.current = page;
       setHasNext(result.hasNext);
     } catch (err: any) {
+      if (isWeb && id !== request.current) return;
+      failed.current = { page, mode };
       setError(err.response?.data?.message || 'Không thể tải danh sách việc làm');
     } finally {
-      setLoading(false);
-      setRefreshing(false);
-      setLoadingMore(false);
+      if (!isWeb || id === request.current) {
+        pending.current = false; setLoading(false); setRefreshing(false); setLoadingMore(false);
+      }
     }
   }, []);
 
   // ---- Load trang đầu mỗi khi màn hình được focus ----
   useFocusEffect(
     React.useCallback(() => {
-      fetchJobs(0, 'initial');
-    }, [fetchJobs]),
+      if (!isWeb || mode === 'job') fetchJobs(0, 'initial');
+      return () => { if (isWeb) { request.current += 1; pending.current = false; } };
+    }, [fetchJobs, ...(isWeb ? [mode] : [])]),
   );
 
   /** resetVàFetch — Xoá list cũ rồi tải lại từ trang đầu (khi đổi filter). */
@@ -226,7 +243,7 @@ export default function SearchScreen() {
     if (next.jobType !== undefined) { jobTypeRef.current = next.jobType; setJobType(next.jobType); }
     if (next.salary !== undefined) { salaryRef.current = next.salary; setSalaryRange(next.salary); }
     if (next.sort !== undefined) { sortRef.current = next.sort; setSortOpt(next.sort); }
-    setJobs([]);
+    setJobs([]); setTotal(null);
     fetchJobs(0, 'initial');
   }, [fetchJobs]);
 
@@ -243,7 +260,7 @@ export default function SearchScreen() {
 
   // ---- Handler: cuộn tới cuối → load trang kế ----
   const handleLoadMore = () => {
-    if (!hasNext || loadingMore || loading || refreshing) return;
+    if (!hasNext || loadingMore || loading || refreshing || (isWeb && (pending.current || failed.current))) return;
     fetchJobs(pageRef.current + 1, 'append');
   };
 
@@ -252,11 +269,11 @@ export default function SearchScreen() {
     const statusMeta = STATUS_META[item.status] ?? { label: item.status, bg: '#F3F4F6', text: '#6B7280' };
     return (
       <TouchableOpacity
-        style={styles.jobCard}
+        style={[styles.jobCard, isWeb && web.card]} accessibilityRole="button" accessibilityLabel={`Xem ${item.title} tại ${item.companyName}`}
         activeOpacity={0.7}
         onPress={() => navigation.navigate('JobDetailUser', { jobId: item.id })}
       >
-        <View style={styles.jobHeader}>
+        <View style={[styles.jobHeader, isWeb && web.wrap]}>
           {/* Logo công ty — ảnh thật nếu có, ngược lại ô chữ cái đầu */}
           {item.companyLogoUrl ? (
             <Image source={{ uri: item.companyLogoUrl }} style={styles.logoImage} />
@@ -268,8 +285,8 @@ export default function SearchScreen() {
             </View>
           )}
           <View style={styles.jobHeaderInfo}>
-            <Text style={styles.jobTitle} numberOfLines={2}>{item.title}</Text>
-            <Text style={styles.companyName} numberOfLines={1}>{item.companyName}</Text>
+            <Text style={styles.jobTitle} numberOfLines={isWeb ? undefined : 2}>{item.title}</Text>
+            <Text style={styles.companyName} numberOfLines={isWeb ? undefined : 1}>{item.companyName}</Text>
           </View>
           <View style={[styles.statusBadge, { backgroundColor: statusMeta.bg }]}>
             <Text style={[styles.statusBadgeText, { color: statusMeta.text }]}>{statusMeta.label}</Text>
@@ -310,22 +327,26 @@ export default function SearchScreen() {
   return (
     <View style={styles.container}>
       {/* ===== Header + Segment toggle (Việc làm | Công ty) ===== */}
-      <View style={styles.header}>
-        <Text style={styles.headerTitle}>Tìm kiếm</Text>
-        <View style={styles.segmentWrap}>
+      <View style={[styles.header, isWeb && web.header]}>
+        <Text accessibilityRole="header" style={[styles.headerTitle, isWeb && web.title]}>Tìm kiếm</Text>
+        <View style={[styles.segmentWrap, isWeb && web.segmentWrap]}>
           <TouchableOpacity
-            style={[styles.segmentBtn, mode === 'job' && styles.segmentBtnActive]}
+            accessibilityRole="tab"
+            accessibilityState={{ selected: mode === 'job' }}
+            style={[styles.segmentBtn, mode === 'job' && styles.segmentBtnActive, isWeb && web.segmentBtn, isWeb && mode === 'job' && web.segmentActive]}
             onPress={() => Platform.OS === 'web' ? navigation.setParams({ initialMode: 'job' }) : setMode('job')}
           >
-            <Ionicons name="briefcase-outline" size={15} color={mode === 'job' ? '#fff' : '#C7D2FE'} />
-            <Text style={[styles.segmentText, mode === 'job' && styles.segmentTextActive]}>Việc làm</Text>
+            <Ionicons name="briefcase-outline" size={isWeb ? 18 : 15} color={isWeb ? (mode === 'job' ? '#fff' : '#475569') : mode === 'job' ? '#fff' : '#C7D2FE'} />
+            <Text style={[styles.segmentText, mode === 'job' && styles.segmentTextActive, isWeb && web.segmentText, isWeb && mode === 'job' && web.segmentTextActive]}>Việc làm</Text>
           </TouchableOpacity>
           <TouchableOpacity
-            style={[styles.segmentBtn, mode === 'company' && styles.segmentBtnActive]}
+            accessibilityRole="tab"
+            accessibilityState={{ selected: mode === 'company' }}
+            style={[styles.segmentBtn, mode === 'company' && styles.segmentBtnActive, isWeb && web.segmentBtn, isWeb && mode === 'company' && web.segmentActive]}
             onPress={() => Platform.OS === 'web' ? navigation.setParams({ initialMode: 'company' }) : setMode('company')}
           >
-            <Ionicons name="business-outline" size={15} color={mode === 'company' ? '#fff' : '#C7D2FE'} />
-            <Text style={[styles.segmentText, mode === 'company' && styles.segmentTextActive]}>Công ty</Text>
+            <Ionicons name="business-outline" size={isWeb ? 18 : 15} color={isWeb ? (mode === 'company' ? '#fff' : '#475569') : mode === 'company' ? '#fff' : '#C7D2FE'} />
+            <Text style={[styles.segmentText, mode === 'company' && styles.segmentTextActive, isWeb && web.segmentText, isWeb && mode === 'company' && web.segmentTextActive]}>Công ty</Text>
           </TouchableOpacity>
         </View>
       </View>
@@ -335,12 +356,13 @@ export default function SearchScreen() {
         <CompanySearchScreen />
       ) : (
         <>
-      {/* ===== Search bar ===== */}
-      <View style={styles.searchBar}>
+      <View style={[{ flex: 1 }, isWeb && web.shell]}>
+       {/* ===== Search bar ===== */}
+      <View style={[styles.searchBar, isWeb && web.search]}>
         <Ionicons name="search-outline" size={20} color="#9CA3AF" />
         <TextInput
           style={styles.searchInput}
-          placeholder="Tìm kiếm theo tên job, công ty..."
+          accessibilityLabel="Từ khoá tìm việc" placeholder="Tìm kiếm theo tên job, công ty..."
           placeholderTextColor="#9CA3AF"
           value={search}
           onChangeText={setSearch}
@@ -352,12 +374,13 @@ export default function SearchScreen() {
         </TouchableOpacity>
       </View>
 
-      {/* ===== Bộ lọc ===== */}
-      <View style={styles.filterWrap}>
+      <View style={isWeb ? [web.columns, !wide && web.stacked] : { flex: 1 }}>
+       {/* ===== Bộ lọc ===== */}
+      <View style={[styles.filterWrap, isWeb && web.filters, isWeb && !wide && web.filtersNarrow]}>
         <ScrollView
-          horizontal
+          horizontal={!wide}
           showsHorizontalScrollIndicator={false}
-          contentContainerStyle={styles.filterRow}
+          contentContainerStyle={[styles.filterRow, wide && web.filterColumn]}
         >
           {/* Thành phố */}
           <FilterChip
@@ -414,7 +437,10 @@ export default function SearchScreen() {
         )}
       </View>
 
-      {/* ===== Body ===== */}
+      <View style={{ flex: 1, minWidth: 0, minHeight: 160 }}>
+       {isWeb && <View style={web.resultHeader}><Text style={web.resultCount}>{total == null ? 'Kết quả tìm việc' : total + ' việc làm phù hợp'}</Text><TouchableOpacity accessibilityRole="button" disabled={loading || refreshing || loadingMore} style={web.action} onPress={() => fetchJobs(0, 'refresh')}><Text style={web.actionText}>{refreshing ? 'Đang tải…' : 'Làm mới'}</Text></TouchableOpacity></View>}
+       {isWeb && error && <View style={web.error}><Text accessibilityRole="alert" style={web.errorText}>{error}</Text><TouchableOpacity accessibilityRole="button" disabled={loading || refreshing || loadingMore} style={web.action} onPress={() => { const retry = failed.current; if (retry) fetchJobs(retry.page, retry.mode); }}><Text style={web.actionText}>Thử lại</Text></TouchableOpacity></View>}
+       {/* ===== Body ===== */}
       {loading ? (
         <View style={styles.centerBox}>
           <ActivityIndicator size="large" color="#4F46E5" />
@@ -442,37 +468,40 @@ export default function SearchScreen() {
           data={jobs}
           keyExtractor={(item) => String(item.id)}
           renderItem={renderJob}
-          contentContainerStyle={styles.listContent}
+          contentContainerStyle={[styles.listContent, isWeb && web.list]}
           showsVerticalScrollIndicator={false}
-          refreshControl={
+          refreshControl={isWeb ? undefined : (
             <RefreshControl
               refreshing={refreshing}
               onRefresh={() => fetchJobs(0, 'refresh')}
               colors={['#4F46E5']}
               tintColor="#4F46E5"
             />
-          }
-          onEndReached={handleLoadMore}
+          )}
+          onEndReached={isWeb ? undefined : handleLoadMore}
           onEndReachedThreshold={0.4}
           ListFooterComponent={
             loadingMore ? (
               <ActivityIndicator style={styles.footerLoader} color="#4F46E5" />
-            ) : !hasNext && jobs.length > 0 ? (
+            ) : isWeb && hasNext ? <TouchableOpacity accessibilityRole="button" disabled={refreshing || !!error} style={web.action} onPress={handleLoadMore}><Text style={web.actionText}>Tải thêm việc làm</Text></TouchableOpacity> : !hasNext && jobs.length > 0 ? (
               <Text style={styles.endText}>Đã hiển thị toàn bộ việc làm</Text>
             ) : null
           }
         />
       )}
 
-      {/* ===== Modal chọn bộ lọc ===== */}
+      </View>
+       </View>
+       </View>
+       {/* ===== Modal chọn bộ lọc ===== */}
       <Modal
         visible={picker !== null}
         transparent
-        animationType="slide"
+        animationType={isWeb ? 'fade' : 'slide'}
         onRequestClose={() => setPicker(null)}
       >
-        <View style={styles.modalOverlay}>
-          <View style={styles.modalContent}>
+        <View style={[styles.modalOverlay, isWeb && web.overlay]}>
+          <View style={[styles.modalContent, isWeb && web.dialog]}>
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>
                 {picker === 'city' ? 'Chọn thành phố' : picker === 'seniority' ? 'Chọn cấp bậc' : picker === 'jobType' ? 'Chọn loại hình' : picker === 'salary' ? 'Chọn mức lương' : 'Sắp xếp theo'}
@@ -875,4 +904,13 @@ const styles = StyleSheet.create({
   },
   optionLabel: { fontSize: 15, color: '#374151' },
   optionLabelActive: { color: '#4F46E5', fontWeight: '600' },
+});
+
+const web = StyleSheet.create({
+  segmentWrap: { backgroundColor: '#F1F5F9', borderWidth: 1, borderColor: '#CBD5E1', padding: 4, gap: 4 },
+  segmentBtn: { minHeight: 44 },
+  segmentActive: { backgroundColor: '#4F46E5' },
+  segmentText: { color: '#475569', fontSize: 15, fontWeight: '600' },
+  segmentTextActive: { color: '#fff', fontWeight: '700' },
+ header: { backgroundColor: '#fff', borderBottomWidth: 1, borderBottomColor: '#E2E8F0' }, title: { color: '#17223B' }, shell: { width: '100%', maxWidth: webLayout.dashboard, alignSelf: 'center', padding: 18 }, search: { marginHorizontal: 0, marginTop: 0, marginBottom: 20, shadowOpacity: 0, elevation: 0 }, columns: { flex: 1, flexDirection: 'row', gap: 22, minHeight: 0 }, stacked: { flexDirection: 'column' }, filters: { width: 240, marginHorizontal: 0, marginTop: 0, padding: 16, backgroundColor: '#fff', borderRadius: 14, borderWidth: 1, borderColor: '#E2E8F0', maxHeight: 500 }, filtersNarrow: { width: '100%', maxHeight: 145 }, filterColumn: { flexDirection: 'column', alignItems: 'flex-start', gap: 14 }, card: { padding: 22, borderWidth: 1, borderColor: '#E2E8F0', shadowOpacity: 0, elevation: 0 }, wrap: { flexWrap: 'wrap' }, list: { paddingHorizontal: 0, paddingTop: 0 }, resultHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, marginBottom: 12 }, resultCount: { color: '#334155', fontSize: 14, fontWeight: '600' }, action: { minHeight: 44, justifyContent: 'center', alignItems: 'center', paddingHorizontal: 8 }, actionText: { color: '#4F46E5', fontSize: 13, fontWeight: '600' }, error: { backgroundColor: '#FEF2F2', borderRadius: 12, padding: 12, marginBottom: 14 }, errorText: { color: '#B91C1C', fontSize: 13, lineHeight: 21 }, overlay: { justifyContent: 'center', alignItems: 'center', padding: 20 }, dialog: { width: '100%', maxWidth: 520, maxHeight: '85%', borderRadius: 18 },
 });

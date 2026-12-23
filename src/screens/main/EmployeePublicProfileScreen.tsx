@@ -19,7 +19,7 @@
 //   - Bổ sung section Chứng chỉ (certificates) — thứ mà
 //     ApplicationDetailResponse KHÔNG có, chỉ profile đầy đủ mới có
 
-import React, { useState, useCallback, useEffect } from 'react';
+import React, { useState, useCallback, useEffect, useRef } from 'react';
 import {
   View,
   Text,
@@ -28,6 +28,8 @@ import {
   ActivityIndicator,
   TouchableOpacity,
   Image,
+  Platform,
+  useWindowDimensions,
 } from 'react-native';
 import { useNavigation, useRoute } from '@react-navigation/native';
 import type { RouteProp } from '@react-navigation/native';
@@ -35,6 +37,9 @@ import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import type { RootStackParamList, EmployeeResponse } from '@/types';
 import { getPublicEmployeeProfile } from '@/services/employeeService';
 import { Ionicons } from '@expo/vector-icons';
+import { webLayout } from '@/config/layout';
+
+const isWeb = Platform.OS === 'web';
 
 type EmployeePublicProfileNav = NativeStackNavigationProp<RootStackParamList, 'EmployeePublicProfile'>;
 
@@ -43,26 +48,35 @@ export default function EmployeePublicProfileScreen() {
   const route = useRoute<RouteProp<RootStackParamList, 'EmployeePublicProfile'>>();
   const { employeeId } = route.params;
 
+  const { width } = useWindowDimensions();
+  const wide = isWeb && width >= webLayout.desktop;
+  const request = useRef(0);
+  const [failedAvatar, setFailedAvatar] = useState<string | null>(null);
   const [profile, setProfile] = useState<EmployeeResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
   const fetchProfile = useCallback(async () => {
+    const id = ++request.current;
     setLoading(true);
     setError('');
+    if (isWeb) setProfile(null);
     try {
       const data = await getPublicEmployeeProfile(employeeId);
+      if (isWeb && id !== request.current) return;
       setProfile(data);
     } catch (err: any) {
+      if (isWeb && id !== request.current) return;
+      if (isWeb) setProfile(null);
       // 404 khi ứng viên đổi isPublic sang false sau khi ứng tuyển
       // → hiển thị thông báo rõ ràng thay vì màn hình lỗi chung
       if (err.response?.status === 404) {
-        setError('Ứng viên đã ẩn hồ sơ cá nhân');
+        setError(isWeb ? 'Hồ sơ không tồn tại hoặc không còn được công khai.' : 'Ứng viên đã ẩn hồ sơ cá nhân');
       } else {
         setError(err.response?.data?.message || 'Không thể tải hồ sơ ứng viên');
       }
     } finally {
-      setLoading(false);
+      if (!isWeb || id === request.current) setLoading(false);
     }
   }, [employeeId]);
 
@@ -70,13 +84,14 @@ export default function EmployeePublicProfileScreen() {
   // vì đây là hồ sơ người khác, không thay đổi trong phiên làm việc này)
   useEffect(() => {
     fetchProfile();
+    return () => { if (isWeb) request.current += 1; };
   }, [fetchProfile]);
 
   // ===== Loading =====
   if (loading && !profile) {
     return (
-      <View style={styles.container}>
-        <Header navigation={navigation} />
+      <View style={[styles.container, isWeb && web.page]}>
+        <Header navigation={navigation} onRefresh={fetchProfile} loading={loading} />
         <View style={styles.centerBox}>
           <ActivityIndicator size="large" color="#4F46E5" />
         </View>
@@ -87,8 +102,8 @@ export default function EmployeePublicProfileScreen() {
   // ===== Error =====
   if (error && !profile) {
     return (
-      <View style={styles.container}>
-        <Header navigation={navigation} />
+      <View style={[styles.container, isWeb && web.page]}>
+        <Header navigation={navigation} onRefresh={fetchProfile} loading={loading} />
         <View style={styles.centerBox}>
           <Ionicons name="eye-off-outline" size={48} color="#EF4444" />
           <Text style={styles.errorText}>{error}</Text>
@@ -106,26 +121,26 @@ export default function EmployeePublicProfileScreen() {
   if (!profile) return null;
 
   return (
-    <View style={styles.container}>
-      <Header navigation={navigation} />
+    <View style={[styles.container, isWeb && web.page]}>
+      <Header navigation={navigation} onRefresh={fetchProfile} loading={loading} />
 
       <ScrollView
         style={styles.scrollView}
-        contentContainerStyle={styles.scrollContent}
-        showsVerticalScrollIndicator={false}
+        contentContainerStyle={[styles.scrollContent, isWeb && web.content, isWeb && width < webLayout.tablet && web.compact]}
+        showsVerticalScrollIndicator={isWeb}
       >
         {/* ===== Avatar + Tên ===== */}
-        <View style={styles.profileHeader}>
+        <View style={[styles.profileHeader, isWeb && web.hero]}>
           <View style={styles.avatarContainer}>
-            {profile.avatarUrl ? (
-              <Image source={{ uri: profile.avatarUrl }} style={styles.avatarImage} />
+            {profile.avatarUrl && (!isWeb || failedAvatar !== profile.avatarUrl) ? (
+              <Image source={{ uri: profile.avatarUrl }} style={styles.avatarImage} onError={isWeb ? () => setFailedAvatar(profile.avatarUrl) : undefined} />
             ) : (
               <View style={styles.avatarPlaceholder}>
                 <Ionicons name="person" size={36} color="#fff" />
               </View>
             )}
           </View>
-          <Text style={styles.fullName}>{profile.fullName ?? 'Chưa cập nhật'}</Text>
+          <Text accessibilityRole="header" style={[styles.fullName, isWeb && web.name]}>{profile.fullName ?? 'Chưa cập nhật'}</Text>
           <Text style={styles.title}>{profile.title || 'Chưa có chức danh'}</Text>
           {profile.isOpenToWork ? (
             <View style={styles.badgeOpenToWork}>
@@ -135,17 +150,20 @@ export default function EmployeePublicProfileScreen() {
           ) : null}
         </View>
 
+        <View style={wide && web.columns}>
+        <View style={wide && web.sidebar}>
         {/* ===== Bio ===== */}
-        <View style={styles.section}>
+        <View style={[styles.section, isWeb && web.section]}>
+          {isWeb && <Text accessibilityRole="header" style={styles.sectionTitle}>Giới thiệu</Text>}
           {profile.bio ? (
-            <Text style={styles.bioText}>{profile.bio}</Text>
+            <Text style={[styles.bioText, isWeb && web.paragraph]}>{profile.bio}</Text>
           ) : (
-            <Text style={styles.emptyPlaceholder}>Chưa có mô tả về bản thân</Text>
+            <Text style={[styles.emptyPlaceholder, isWeb && web.secondary]}>Chưa có mô tả về bản thân</Text>
           )}
         </View>
 
         {/* ===== Thông tin liên hệ ===== */}
-        <View style={styles.section}>
+        <View style={[styles.section, isWeb && web.section]}>
           <Text style={styles.sectionTitle}>Thông tin liên hệ</Text>
           <View style={styles.infoGrid}>
             <InfoRow icon="call-outline" label="Số điện thoại" value={profile.phone || 'Chưa cập nhật'} />
@@ -157,7 +175,7 @@ export default function EmployeePublicProfileScreen() {
         </View>
 
         {/* ===== Liên kết ===== */}
-        <View style={styles.section}>
+        <View style={[styles.section, isWeb && web.section]}>
           <Text style={styles.sectionTitle}>Liên kết</Text>
           <View style={styles.infoGrid}>
             <InfoRow icon="logo-github" label="GitHub" value={profile.githubUrl || 'Chưa cập nhật'} isLink={!!profile.githubUrl} />
@@ -167,7 +185,7 @@ export default function EmployeePublicProfileScreen() {
         </View>
 
         {/* ===== Kỹ năng ===== */}
-        <View style={styles.section}>
+        <View style={[styles.section, isWeb && web.section]}>
           <Text style={styles.sectionTitle}>Kỹ năng</Text>
           {profile.skills && profile.skills.length > 0 ? (
             <View style={styles.skillsContainer}>
@@ -178,12 +196,14 @@ export default function EmployeePublicProfileScreen() {
               ))}
             </View>
           ) : (
-            <Text style={styles.emptyPlaceholder}>Chưa có kỹ năng nào</Text>
+            <Text style={[styles.emptyPlaceholder, isWeb && web.secondary]}>Chưa có kỹ năng nào</Text>
           )}
         </View>
 
+        </View>
+        <View style={wide && web.main}>
         {/* ===== Kinh nghiệm ===== */}
-        <View style={styles.section}>
+        <View style={[styles.section, isWeb && web.section]}>
           <Text style={styles.sectionTitle}>Kinh nghiệm</Text>
           {profile.experiences && profile.experiences.length > 0 ? (
             profile.experiences.map((exp, index) => (
@@ -196,18 +216,18 @@ export default function EmployeePublicProfileScreen() {
                     {formatDateRange(exp.startDate, exp.endDate, exp.isCurrent)}
                   </Text>
                   {exp.description ? (
-                    <Text style={styles.expDesc} numberOfLines={3}>{exp.description}</Text>
+                    <Text style={[styles.expDesc, isWeb && web.paragraph]} numberOfLines={isWeb ? undefined : 3}>{exp.description}</Text>
                   ) : null}
                 </View>
               </View>
             ))
           ) : (
-            <Text style={styles.emptyPlaceholder}>Chưa có kinh nghiệm làm việc</Text>
+            <Text style={[styles.emptyPlaceholder, isWeb && web.secondary]}>Chưa có kinh nghiệm làm việc</Text>
           )}
         </View>
 
         {/* ===== Học vấn ===== */}
-        <View style={styles.section}>
+        <View style={[styles.section, isWeb && web.section]}>
           <Text style={styles.sectionTitle}>Học vấn</Text>
           {profile.education && profile.education.length > 0 ? (
             profile.education.map((edu, index) => (
@@ -219,18 +239,18 @@ export default function EmployeePublicProfileScreen() {
                   <Text style={styles.expDate}>
                     {formatDateRange(edu.startDate, edu.endDate, edu.isCurrent)}
                   </Text>
-                  {edu.degree ? <Text style={styles.expDesc}>{edu.degree}</Text> : null}
-                  {edu.description ? <Text style={styles.expDesc}>{edu.description}</Text> : null}
+                  {edu.degree ? <Text style={[styles.expDesc, isWeb && web.paragraph]}>{edu.degree}</Text> : null}
+                  {edu.description ? <Text style={[styles.expDesc, isWeb && web.paragraph]}>{edu.description}</Text> : null}
                 </View>
               </View>
             ))
           ) : (
-            <Text style={styles.emptyPlaceholder}>Chưa có thông tin học vấn</Text>
+            <Text style={[styles.emptyPlaceholder, isWeb && web.secondary]}>Chưa có thông tin học vấn</Text>
           )}
         </View>
 
         {/* ===== Chứng chỉ ===== */}
-        <View style={styles.section}>
+        <View style={[styles.section, isWeb && web.section]}>
           <Text style={styles.sectionTitle}>Chứng chỉ</Text>
           {profile.certificates && profile.certificates.length > 0 ? (
             profile.certificates.map((cert, index) => (
@@ -249,10 +269,12 @@ export default function EmployeePublicProfileScreen() {
               </View>
             ))
           ) : (
-            <Text style={styles.emptyPlaceholder}>Chưa có chứng chỉ nào</Text>
+            <Text style={[styles.emptyPlaceholder, isWeb && web.secondary]}>Chưa có chứng chỉ nào</Text>
           )}
         </View>
 
+        </View>
+        </View>
         {/* Bottom spacing */}
         <View style={{ height: 40 }} />
       </ScrollView>
@@ -265,7 +287,12 @@ export default function EmployeePublicProfileScreen() {
 // ============================================================
 
 /** Header chung — nút back + title */
-function Header({ navigation }: { navigation: EmployeePublicProfileNav }) {
+function Header({ navigation, onRefresh, loading }: { navigation: EmployeePublicProfileNav; onRefresh: () => void; loading: boolean }) {
+  if (isWeb) return <View style={web.header}>
+    <TouchableOpacity accessibilityRole="button" accessibilityLabel="Quay lại" style={web.button} onPress={() => navigation.goBack()}><Ionicons name="arrow-back" size={22} color="#475569" /></TouchableOpacity>
+    <View style={web.heading}><Text style={web.eyebrow}>FINDJOB / ỨNG VIÊN</Text><Text accessibilityRole="header" style={web.headerTitle}>Hồ sơ ứng viên công khai</Text></View>
+    <TouchableOpacity accessibilityRole="button" accessibilityLabel="Làm mới hồ sơ" disabled={loading} style={web.button} onPress={onRefresh}>{loading ? <ActivityIndicator color="#4F46E5" /> : <Ionicons name="refresh-outline" size={21} color="#4F46E5" />}<Text style={web.action}>Làm mới</Text></TouchableOpacity>
+  </View>;
   return (
     <View style={styles.header}>
       <TouchableOpacity onPress={() => navigation.goBack()} style={styles.backButton}>
@@ -283,14 +310,21 @@ function InfoRow({ icon, label, value, isLink }: {
   value: string;
   isLink?: boolean;
 }) {
+  let href: string | undefined;
+  if (isWeb && isLink) {
+    try { const url = new URL(value); if (url.protocol === 'https:' || url.protocol === 'http:') href = url.href; } catch { /* Invalid URLs remain plain text. */ }
+  }
   return (
     <View style={styles.infoRow}>
       <Ionicons name={icon} size={18} color="#6B7280" style={styles.infoIcon} />
       <View style={styles.infoContent}>
         <Text style={styles.infoLabel}>{label}</Text>
-        <Text style={[styles.infoValue, isLink && styles.infoLink]} numberOfLines={1}>
-          {value}
-        </Text>
+        <Text
+          accessibilityRole={href ? 'link' : undefined}
+          onPress={href ? () => { window.open(href, '_blank', 'noopener,noreferrer'); } : undefined}
+          style={[styles.infoValue, isLink && styles.infoLink, isWeb && web.value]}
+          numberOfLines={isWeb ? undefined : 1}
+        >{value}</Text>
       </View>
     </View>
   );
@@ -470,4 +504,17 @@ const styles = StyleSheet.create({
   expCompany: { fontSize: 13, color: '#6B7280', marginTop: 2 },
   expDate: { fontSize: 12, color: '#9CA3AF', marginTop: 2 },
   expDesc: { fontSize: 13, color: '#6B7280', marginTop: 6, lineHeight: 20 },
+});
+
+// Web-only layout; native retains the original section order and styles.
+const web = StyleSheet.create({
+  page: { backgroundColor: '#F4F6FB' },
+  header: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 12, paddingHorizontal: 24, paddingVertical: 18, backgroundColor: '#fff', borderBottomWidth: 1, borderBottomColor: '#E2E8F0' },
+  heading: { flex: 1, minWidth: 200 }, eyebrow: { fontSize: 10, fontWeight: '700', letterSpacing: 1.1, color: '#64748B', marginBottom: 5 }, headerTitle: { fontSize: 20, fontWeight: '700', color: '#17223B' },
+  button: { minHeight: 44, minWidth: 44, paddingHorizontal: 10, borderRadius: 10, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, backgroundColor: '#F8FAFC' }, action: { color: '#4F46E5', fontSize: 13, fontWeight: '600' },
+  content: { width: '100%', maxWidth: webLayout.form, alignSelf: 'center', padding: webLayout.gutter }, compact: { padding: 14 },
+  hero: { borderRadius: 20, borderWidth: 1, borderColor: '#E2E8F0', paddingVertical: 32, marginBottom: 22, shadowOpacity: 0, elevation: 0 }, name: { fontSize: 28, lineHeight: 36 },
+  columns: { flexDirection: 'row', alignItems: 'flex-start', gap: 24 }, sidebar: { width: 320, minWidth: 0 }, main: { flex: 1, minWidth: 0 },
+  section: { marginHorizontal: 0, marginTop: 0, marginBottom: 20, padding: 22, borderRadius: 16, borderWidth: 1, borderColor: '#E2E8F0', shadowOpacity: 0, elevation: 0 },
+  secondary: { color: '#64748B', fontStyle: 'normal', lineHeight: 22 }, paragraph: { fontSize: 15, lineHeight: 25, color: '#475569' }, value: { fontSize: 14, lineHeight: 22, flexShrink: 1 },
 });

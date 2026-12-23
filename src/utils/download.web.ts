@@ -1,10 +1,14 @@
 import api from '@/services/api';
 import { Alert } from './feedback';
 
-async function fetchPdf(url: string) {
+export async function fetchPdf(url: string) {
   const target = new URL(url, window.location.origin);
   const base = new URL(api.defaults.baseURL || '/', window.location.origin);
   if (target.username || target.password) throw new Error();
+  // Các đơn cũ lưu trường url (HTTP) của Cloudinary thay vì secure_url.
+  if (target.origin === 'http://res.cloudinary.com') {
+    target.protocol = 'https:';
+  }
   let blob: Blob;
   if (target.origin === base.origin && target.pathname.startsWith('/api/')) {
     blob = (await api.get<Blob>(target.href, { responseType: 'blob' })).data;

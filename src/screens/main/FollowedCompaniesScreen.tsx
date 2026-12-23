@@ -25,6 +25,8 @@ import {
   TouchableOpacity,
   RefreshControl,
   Image,
+  Platform,
+  useWindowDimensions,
 } from 'react-native';
 import { useNavigation, useFocusEffect } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
@@ -34,10 +36,21 @@ import { storage } from '@/services/storage';
 import { getCityLabel } from '@/constants/cities';
 import { Ionicons } from '@expo/vector-icons';
 
+import { webLayout } from '@/config/layout';
+const isWeb = Platform.OS === 'web';
+
 type FollowedNav = NativeStackNavigationProp<RootStackParamList, 'FollowedCompanies'>;
 
 export default function FollowedCompaniesScreen() {
   const navigation = useNavigation<FollowedNav>();
+  const { width } = useWindowDimensions();
+  const wide = isWeb && width >= webLayout.desktop;
+  const requestId = useRef(0);
+  const pending = useRef(false);
+  const mutation = useRef(false);
+  const focused = useRef(false);
+  const [failedPage, setFailedPage] = useState<number | null>(null);
+  const [failedLogos, setFailedLogos] = useState<Record<string, boolean>>({});
 
   // ---- State: dữ liệu ----
   const [companies, setCompanies] = useState<FollowedCompanyResponse[]>([]);
@@ -62,6 +75,10 @@ export default function FollowedCompaniesScreen() {
    * @param mode  'initial'/'refresh' (thay toàn bộ) | 'append' (thêm vào cuối)
    */
   const fetchPage = useCallback(async (page: number, mode: 'initial' | 'refresh' | 'append') => {
+    if (mode === 'append' && (pending.current || mutation.current)) return;
+    const id = ++requestId.current;
+    pending.current = true;
+    setFailedPage(null);
     if (mode === 'append') setLoadingMore(true);
     else if (mode === 'refresh') setRefreshing(true);
     else setLoading(true);
@@ -69,15 +86,26 @@ export default function FollowedCompaniesScreen() {
 
     try {
       const result = await getFollowedCompanies({ page, size: 20 });
-      setCompanies((prev) => (mode === 'append' ? [...prev, ...result.items] : result.items));
+      if (id !== requestId.current) return;
+      setCompanies((prev) => (mode === 'append' ? [...prev, ...result.items.filter(item => !prev.some(old => old.companyId === item.companyId))] : result.items));
       pageRef.current = page;
       setHasNext(result.hasNext);
     } catch (err: any) {
+      if (id !== requestId.current) return;
+      if ([401, 403, 404].includes(err.response?.status)) {
+        setCompanies([]);
+        pageRef.current = 0;
+        setHasNext(false);
+      }
+      setFailedPage(page);
       setError(err.response?.data?.message || 'Không thể tải danh sách công ty đã theo dõi');
     } finally {
-      setLoading(false);
-      setRefreshing(false);
-      setLoadingMore(false);
+      if (id === requestId.current) {
+        pending.current = false;
+        setLoading(false);
+        setRefreshing(false);
+        setLoadingMore(false);
+      }
     }
   }, []);
 
@@ -86,8 +114,11 @@ export default function FollowedCompaniesScreen() {
   // chi tiết (CompanyDetailUser) rồi quay lại → tự refetch để list đúng.
   useFocusEffect(
     React.useCallback(() => {
+      let active = true;
+      focused.current = true;
       storage.getUser().then((u) => {
-        const emp = u?.roles?.[0]?.name === 'USER';
+        if (!active) return;
+        const emp = u?.roles?.some(role => role.name === 'USER') ?? false;
         setIsEmployee(emp);
         setRoleChecked(true);
         if (emp) {
@@ -100,7 +131,19 @@ export default function FollowedCompaniesScreen() {
           pageRef.current = 0;
           setHasNext(false);
         }
+      }).catch(() => {
+        if (!active) return;
+        setRoleChecked(true);
+        setIsEmployee(false);
+        setCompanies([]);
+        setLoading(false);
       });
+      return () => {
+        active = false;
+        focused.current = false;
+        requestId.current += 1;
+        pending.current = false;
+      };
     }, [fetchPage]),
   );
 
@@ -109,19 +152,28 @@ export default function FollowedCompaniesScreen() {
    * Xác nhận trước (thao tác xoá), gọi API, xoá khỏi list ngay khi thành công.
    */
   const handleUnfollow = (item: FollowedCompanyResponse) => {
+    if (mutation.current || pending.current || !isEmployee) return;
     Alert.alert('Bỏ theo dõi công ty', `Bạn có chắc muốn bỏ theo dõi "${item.companyName}"?`, [
       { text: 'Hủy', style: 'cancel' },
       {
         text: 'Bỏ theo dõi',
         style: 'destructive',
         onPress: async () => {
+          if (mutation.current || pending.current || !focused.current) return;
+          mutation.current = true;
           setUnfollowingId(item.companyId);
           try {
             await unfollowCompany(item.companyId);
+            if (!focused.current) return;
             setCompanies((prev) => prev.filter((c) => c.companyId !== item.companyId));
+            // Xóa một dòng làm lệch offset. Đọc lại trang đầu trước khi tải tiếp.
+            pageRef.current = 0;
+            setHasNext(false);
+            await fetchPage(0, 'refresh');
           } catch (err: any) {
             Alert.alert('Lỗi', err.response?.data?.message || 'Không thể bỏ theo dõi, vui lòng thử lại');
           } finally {
+            mutation.current = false;
             setUnfollowingId(null);
           }
         },
@@ -131,7 +183,7 @@ export default function FollowedCompaniesScreen() {
 
   // ---- Handler: cuộn tới cuối → load trang kế ----
   const handleLoadMore = () => {
-    if (!hasNext || loadingMore || loading || refreshing) return;
+    if (!hasNext || loadingMore || loading || refreshing || pending.current || mutation.current || error) return;
     fetchPage(pageRef.current + 1, 'append');
   };
 
@@ -144,14 +196,17 @@ export default function FollowedCompaniesScreen() {
     const meta = [item.industry, item.city ? getCityLabel(item.city) : null].filter(Boolean).join(' · ');
     return (
       <TouchableOpacity
-        style={styles.companyCard}
+        accessibilityRole="button"
+        accessibilityLabel={`Xem công ty ${item.companyName}`}
+        style={[styles.companyCard, isWeb && web.card, wide && web.cardWide]}
         activeOpacity={0.7}
         onPress={() => navigation.navigate('CompanyDetailUser', { companyId: item.companyId })}
       >
-        <View style={styles.cardHeader}>
+        <View style={[styles.cardHeader, isWeb && web.cardHeader]}>
           {/* Logo công ty — ảnh thật nếu có, ngược lại ô chữ cái đầu */}
-          {item.companyLogoUrl ? (
-            <Image source={{ uri: item.companyLogoUrl }} style={styles.logoImage} />
+          {item.companyLogoUrl && !failedLogos[item.companyLogoUrl] ? (
+            <Image source={{ uri: item.companyLogoUrl }} style={styles.logoImage}
+              onError={() => { if (item.companyLogoUrl) setFailedLogos(prev => ({ ...prev, [item.companyLogoUrl!]: true })); }} />
           ) : (
             <View style={styles.logoWrap}>
               <Text style={styles.logoText} numberOfLines={1}>
@@ -160,26 +215,31 @@ export default function FollowedCompaniesScreen() {
             </View>
           )}
           <View style={styles.cardInfo}>
-            <Text style={styles.companyName} numberOfLines={1}>{item.companyName}</Text>
-            {meta ? <Text style={styles.companyMeta} numberOfLines={1}>{meta}</Text> : null}
+            <Text style={styles.companyName} numberOfLines={isWeb ? undefined : 1}>{item.companyName}</Text>
+            {meta ? <Text style={styles.companyMeta} numberOfLines={isWeb ? undefined : 1}>{meta}</Text> : null}
           </View>
 
           {/* Nút bỏ follow — trái tim đậm (đang follow) → tap để unfollow */}
           <TouchableOpacity
-            style={styles.unfollowButton}
-            onPress={() => handleUnfollow(item)}
-            disabled={unfollowingId === item.companyId}
+            accessibilityRole="button"
+            accessibilityLabel={`Bỏ theo dõi ${item.companyName}`}
+            style={[styles.unfollowButton, isWeb && web.unfollow]}
+            onPress={(event) => { event.stopPropagation(); handleUnfollow(item); }}
+            disabled={unfollowingId !== null || loading || refreshing || loadingMore}
             hitSlop={8}
           >
             {unfollowingId === item.companyId ? (
               <ActivityIndicator size="small" color="#EF4444" />
             ) : (
-              <Ionicons name="heart" size={20} color="#EF4444" />
+              <>
+                <Ionicons name="heart" size={20} color="#EF4444" />
+                {isWeb && <Text style={web.unfollowText}>Bỏ theo dõi</Text>}
+              </>
             )}
           </TouchableOpacity>
         </View>
 
-        <View style={styles.cardFooter}>
+        <View style={[styles.cardFooter, wide && web.cardFooter]}>
           <Ionicons name="people-outline" size={13} color="#9CA3AF" />
           <Text style={styles.footerText}>{item.followerCount} người theo dõi</Text>
         </View>
@@ -187,10 +247,28 @@ export default function FollowedCompaniesScreen() {
     );
   };
 
+  const retry = () => {
+    const page = failedPage ?? 0;
+    void fetchPage(page, page > 0 ? 'append' : 'refresh');
+  };
+
   return (
-    <View style={styles.container}>
+    <View style={[styles.container, isWeb && web.page]}>
       {/* ===== Header: nút back + title ===== */}
-      <View style={styles.header}>
+      {isWeb ? (
+        <View style={web.header}>
+          <TouchableOpacity accessibilityRole="button" accessibilityLabel="Quay lại" style={web.action}
+            onPress={() => navigation.canGoBack() ? navigation.goBack() : navigation.navigate('Search', { initialMode: 'company' })}>
+            <Ionicons name="arrow-back" size={22} color="#4F46E5" />
+          </TouchableOpacity>
+          <Text accessibilityRole="header" style={web.title}>Công ty đã theo dõi</Text>
+          {roleChecked && isEmployee && <TouchableOpacity accessibilityRole="button" style={web.action}
+            disabled={loading || refreshing || unfollowingId !== null} onPress={() => fetchPage(0, 'refresh')}>
+            {loading || refreshing ? <ActivityIndicator color="#4F46E5" /> : <Ionicons name="refresh-outline" size={20} color="#4F46E5" />}
+            <Text style={web.actionText}>Làm mới</Text>
+          </TouchableOpacity>}
+        </View>
+      ) : <View style={styles.header}>
         <TouchableOpacity
           style={styles.backButton}
           onPress={() => navigation.goBack()}
@@ -201,7 +279,7 @@ export default function FollowedCompaniesScreen() {
         <Text style={styles.headerTitle}>Công ty đã theo dõi</Text>
         {/* Spacer cân xứng với nút back bên trái để title nằm giữa */}
         <View style={styles.backButton} />
-      </View>
+      </View>}
 
       {/* ===== Body ===== */}
       {!roleChecked || (roleChecked && isEmployee && loading) ? (
@@ -232,29 +310,45 @@ export default function FollowedCompaniesScreen() {
           <Text style={styles.emptySubtext}>
             Tìm công ty bạn quan tâm và bấm nút "Theo dõi" để cập nhật tin tức.
           </Text>
+          {isWeb && <TouchableOpacity accessibilityRole="button" style={styles.retryButton}
+            onPress={() => navigation.navigate('Search', { initialMode: 'company' })}>
+            <Text style={styles.retryText}>Tìm công ty</Text>
+          </TouchableOpacity>}
         </View>
       ) : (
         <FlatList
           data={companies}
           keyExtractor={(item) => String(item.companyId)}
           renderItem={renderCompany}
-          contentContainerStyle={styles.listContent}
-          showsVerticalScrollIndicator={false}
-          refreshControl={
+          contentContainerStyle={[styles.listContent, isWeb && web.list]}
+          showsVerticalScrollIndicator={isWeb}
+          refreshControl={isWeb ? undefined : (
             <RefreshControl
               refreshing={refreshing}
-              onRefresh={() => fetchPage(0, 'refresh')}
+              onRefresh={() => { if (!mutation.current) void fetchPage(0, 'refresh'); }}
               colors={['#4F46E5']}
               tintColor="#4F46E5"
             />
-          }
-          onEndReached={handleLoadMore}
+          )}
+          onEndReached={isWeb ? undefined : handleLoadMore}
           onEndReachedThreshold={0.4}
+          ListHeaderComponent={error ? (
+            <View style={web.errorBox}>
+              <Text accessibilityRole="alert" style={web.error}>{error}</Text>
+              <TouchableOpacity accessibilityRole="button" disabled={refreshing || loadingMore || unfollowingId !== null}
+                style={web.action} onPress={retry}><Text style={web.actionText}>Thử lại</Text></TouchableOpacity>
+            </View>
+          ) : null}
           ListFooterComponent={
             loadingMore ? (
               <ActivityIndicator style={styles.footerLoader} color="#4F46E5" />
             ) : !hasNext && companies.length > 0 ? (
               <Text style={styles.endText}>Đã hiển thị toàn bộ công ty đang theo dõi</Text>
+            ) : isWeb && hasNext && !error ? (
+              <TouchableOpacity accessibilityRole="button" style={web.more}
+                disabled={refreshing || unfollowingId !== null} onPress={handleLoadMore}>
+                <Text style={web.actionText}>Tải thêm công ty</Text>
+              </TouchableOpacity>
             ) : null
           }
         />
@@ -363,4 +457,22 @@ const styles = StyleSheet.create({
     fontSize: 13,
     marginVertical: 16,
   },
+});
+
+const web = StyleSheet.create({
+  page: { backgroundColor: '#F4F6FB' },
+  header: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 12, padding: 16, backgroundColor: '#fff' },
+  title: { flex: 1, minWidth: 180, fontSize: 22, fontWeight: '700', color: '#17223B' },
+  action: { minWidth: 44, minHeight: 44, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 },
+  actionText: { color: '#4F46E5', fontSize: 14, fontWeight: '600' },
+  list: { width: '100%', maxWidth: webLayout.list, alignSelf: 'center' },
+  card: { borderWidth: 1, borderColor: '#E2E8F0', padding: 20, shadowOpacity: 0, elevation: 0 },
+  cardWide: { flexDirection: 'row', alignItems: 'center', gap: 24 },
+  cardHeader: { flex: 1, minWidth: 0, flexWrap: 'wrap' },
+  cardFooter: { marginTop: 0, paddingTop: 0, borderTopWidth: 0 },
+  unfollow: { width: 'auto', minWidth: 44, minHeight: 44, height: 'auto', paddingHorizontal: 12, flexDirection: 'row', gap: 6 },
+  unfollowText: { color: '#DC2626', fontSize: 13, fontWeight: '600' },
+  more: { minHeight: 48, alignItems: 'center', justifyContent: 'center', marginVertical: 12 },
+  errorBox: { padding: 12, backgroundColor: '#FEF2F2', borderRadius: 12, marginBottom: 16 },
+  error: { color: '#B91C1C', lineHeight: 21 },
 });

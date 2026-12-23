@@ -8,10 +8,11 @@ const client = axios.create({ baseURL: apiOrigin, withCredentials: true, timeout
 let refreshing: Promise<AuthResponse> | undefined;
 
 // Serialize cookie rotation across tabs where Web Locks is available.
-export function withSessionLock<T>(task: () => Promise<T>): Promise<T> {
-  return typeof navigator !== 'undefined' && navigator.locks
-    ? navigator.locks.request('findjob.mobile.session', task)
-    : task();
+export async function withSessionLock<T>(task: () => Promise<T>): Promise<T> {
+  if (typeof navigator !== 'undefined' && navigator.locks) {
+    return await navigator.locks.request('findjob.mobile.session', task);
+  }
+  return task();
 }
 
 export function refreshWebSession() {

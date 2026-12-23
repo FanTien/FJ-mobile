@@ -13,6 +13,7 @@ import {
   Image,
   Modal,
   FlatList,
+  useWindowDimensions,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useNavigation } from '@react-navigation/native';
@@ -26,6 +27,8 @@ import {
 } from '@/services/companyService';
 import { CITIES, getCityLabel } from '@/constants/cities';
 import { Ionicons } from '@expo/vector-icons';
+import { webLayout } from '@/config/layout';
+const isWeb = Platform.OS === 'web';
 
 // expo-image-picker: chọn ảnh từ thư viện (logo + ảnh bìa).
 // Đã cài qua `npx expo install expo-image-picker` (tương thích Expo 54).
@@ -40,6 +43,9 @@ type EditCompanyNav = NativeStackNavigationProp<RootStackParamList, 'EditCompany
 export default function EditCompanyScreen() {
   const navigation = useNavigation<EditCompanyNav>();
   const insets = useSafeAreaInsets();
+  const { width } = useWindowDimensions();
+  const wide = isWeb && width >= webLayout.desktop;
+  const [loadError, setLoadError] = useState('');
 
   // Loading state
   const [initialLoading, setInitialLoading] = useState(true);
@@ -73,6 +79,7 @@ export default function EditCompanyScreen() {
 
   // Load company để pre-fill form
   const loadCompany = useCallback(async () => {
+    if (isWeb) { setInitialLoading(true); setLoadError(''); }
     try {
       const company = await getMyCompany();
       setCompanyId(company.id);
@@ -91,8 +98,8 @@ export default function EditCompanyScreen() {
       setLinkedinUrl(company.linkedinUrl ?? '');
       setContactPosition(company.contactPosition ?? '');
     } catch (err: any) {
-      Alert.alert('Lỗi', 'Không thể tải thông tin công ty');
-      navigation.goBack();
+      if (isWeb) setLoadError(err.response?.data?.message || 'Không thể tải thông tin công ty');
+      else { Alert.alert('Lỗi', 'Không thể tải thông tin công ty'); navigation.goBack(); }
     } finally {
       setInitialLoading(false);
     }
@@ -113,7 +120,7 @@ export default function EditCompanyScreen() {
    * @param kind 'logo' | 'cover' — quyết định endpoint + kiểu crop
    */
   const handlePickImage = async (kind: 'logo' | 'cover') => {
-    if (companyId == null) return;
+    if (companyId == null || (isWeb && (saving || uploadingLogo || uploadingCover))) return;
 
     // Lưu URL hiện tại để restore nếu upload thất bại
     const previous = kind === 'logo' ? logoUrl : coverUrl;
@@ -181,7 +188,7 @@ export default function EditCompanyScreen() {
 
   // Validate & Save
   const handleSave = async () => {
-    if (companyId == null) return;
+    if (companyId == null || (isWeb && (saving || uploadingLogo || uploadingCover))) return;
 
     // Tên công ty bắt buộc (BE: nếu name != null sẽ update — nếu rỗng sẽ lỗi trắng)
     if (!name.trim()) {
@@ -237,17 +244,25 @@ export default function EditCompanyScreen() {
     }
   };
 
+  const webBusy = saving || uploadingLogo || uploadingCover;
+  const webHeader = <View style={web.header}>
+    <TouchableOpacity accessibilityRole="button" accessibilityLabel="Quay lại" disabled={webBusy} onPress={() => navigation.goBack()} style={web.back}><Ionicons name="arrow-back" size={22} color="#475569" /></TouchableOpacity>
+    <View style={web.heading}><Text style={web.eyebrow}>FINDJOB / HỒ SƠ CÔNG TY</Text><Text accessibilityRole="header" style={web.title}>Chỉnh sửa công ty</Text></View>
+    <TouchableOpacity accessibilityRole="button" accessibilityState={{ disabled: webBusy || initialLoading || !!loadError, busy: saving }} disabled={webBusy || initialLoading || !!loadError} style={[web.save, (webBusy || initialLoading || !!loadError) && web.disabled]} onPress={handleSave}>{saving ? <ActivityIndicator color="#fff" /> : <Ionicons name="checkmark-outline" size={20} color="#fff" />}<Text style={web.saveText}>{saving ? 'Đang lưu…' : uploadingLogo || uploadingCover ? 'Đang tải ảnh…' : 'Lưu thay đổi'}</Text></TouchableOpacity>
+  </View>;
+  if (isWeb && loadError) return <View style={web.page}>{webHeader}<View style={styles.loadingContainer}><Text accessibilityRole="alert" style={web.error}>{loadError}</Text><TouchableOpacity accessibilityRole="button" style={web.save} onPress={loadCompany}><Text style={web.saveText}>Thử lại</Text></TouchableOpacity></View></View>;
+
   // ===== Render =====
   if (initialLoading) {
     return (
       <View style={[styles.container, { paddingTop: insets.top }]}>
-        <View style={styles.header}>
+        {isWeb ? webHeader : <View style={styles.header}>
           <TouchableOpacity onPress={() => navigation.goBack()} style={styles.headerBtn}>
             <Ionicons name="close" size={24} color="#fff" />
           </TouchableOpacity>
           <Text style={styles.headerTitle}>Chỉnh sửa công ty</Text>
           <View style={styles.headerBtn} />
-        </View>
+        </View>}
         <View style={styles.loadingContainer}>
           <ActivityIndicator size="large" color="#4F46E5" />
         </View>
@@ -258,7 +273,7 @@ export default function EditCompanyScreen() {
   return (
     <View style={[styles.container, { paddingTop: insets.top }]}>
       {/* Header */}
-      <View style={styles.header}>
+      {isWeb ? webHeader : <View style={styles.header}>
         <TouchableOpacity onPress={() => navigation.goBack()} style={styles.headerBtn}>
           <Ionicons name="close" size={24} color="#fff" />
         </TouchableOpacity>
@@ -274,7 +289,7 @@ export default function EditCompanyScreen() {
             <Ionicons name="checkmark" size={26} color="#fff" />
           )}
         </TouchableOpacity>
-      </View>
+      </View>}
 
       <KeyboardAvoidingView
         style={{ flex: 1 }}
@@ -282,18 +297,22 @@ export default function EditCompanyScreen() {
       >
         <ScrollView
           style={styles.scrollView}
-          contentContainerStyle={styles.scrollContent}
+          contentContainerStyle={[styles.scrollContent, isWeb && web.content]}
           showsVerticalScrollIndicator={false}
           keyboardShouldPersistTaps="handled"
         >
+          {isWeb && <View style={web.intro}><Text style={web.introTitle}>Xây dựng hình ảnh doanh nghiệp</Text><Text style={web.hint}>Các trường có dấu * là bắt buộc. Ảnh được lưu ngay khi tải lên; nút Lưu thay đổi lưu các thông tin bên dưới.</Text></View>}
+          <View style={wide && web.columns}>
+          <View style={wide && web.side}>
           {/* ===== Logo + Cover — đặt ở đầu form ===== */}
-          <View style={[styles.section, styles.imageSection]}>
+          <View style={[styles.section, styles.imageSection, isWeb && web.section]}>
             {/* Ảnh bìa (ngang) */}
             <Text style={styles.sectionTitle}>Ảnh bìa</Text>
             <TouchableOpacity
               style={styles.coverWrapper}
               onPress={() => handlePickImage('cover')}
-              disabled={uploadingCover}
+              disabled={isWeb ? webBusy : uploadingCover}
+              accessibilityRole="button" accessibilityLabel="Chọn ảnh bìa công ty"
               activeOpacity={0.8}
             >
               {coverUrl ? (
@@ -301,7 +320,7 @@ export default function EditCompanyScreen() {
               ) : (
                 <View style={styles.coverPlaceholder}>
                   <Ionicons name="image-outline" size={32} color="#9CA3AF" />
-                  <Text style={styles.imageHint}>Chạm để chọn ảnh bìa</Text>
+                  <Text style={styles.imageHint}>{isWeb ? 'Chọn ảnh bìa' : 'Chạm để chọn ảnh bìa'}</Text>
                 </View>
               )}
               {uploadingCover ? (
@@ -316,7 +335,8 @@ export default function EditCompanyScreen() {
             <TouchableOpacity
               style={styles.logoWrapper}
               onPress={() => handlePickImage('logo')}
-              disabled={uploadingLogo}
+              disabled={isWeb ? webBusy : uploadingLogo}
+              accessibilityRole="button" accessibilityLabel="Chọn logo công ty"
               activeOpacity={0.8}
             >
               {logoUrl ? (
@@ -335,15 +355,18 @@ export default function EditCompanyScreen() {
                 )}
               </View>
             </TouchableOpacity>
-            <Text style={styles.logoHint}>Chạm để đổi logo (tỉ lệ vuông)</Text>
+            <Text style={styles.logoHint}>{isWeb ? 'Chọn logo · gợi ý ảnh vuông' : 'Chạm để đổi logo (tỉ lệ vuông)'}</Text>
           </View>
 
+          </View>
+          <View style={wide && web.main}>
           {/* Thông tin cơ bản */}
-          <View style={styles.section}>
+          <View style={[styles.section, isWeb && web.section]}>
             <Text style={styles.sectionTitle}>Thông tin cơ bản</Text>
 
             <FormField label="Tên công ty *" icon="business-outline">
               <TextInput
+                editable={!isWeb || !saving}
                 style={styles.input}
                 value={name}
                 onChangeText={setName}
@@ -355,6 +378,7 @@ export default function EditCompanyScreen() {
 
             <FormField label="Ngành nghề" icon="pricetag-outline">
               <TextInput
+                editable={!isWeb || !saving}
                 style={styles.input}
                 value={industry}
                 onChangeText={setIndustry}
@@ -366,6 +390,7 @@ export default function EditCompanyScreen() {
 
             <FormField label="Quy mô công ty" icon="people-outline">
               <TextInput
+                editable={!isWeb || !saving}
                 style={styles.input}
                 value={companySize}
                 onChangeText={setCompanySize}
@@ -379,6 +404,8 @@ export default function EditCompanyScreen() {
               {/* Nút mở modal chọn thành phố — hiển thị tên tiếng Việt */}
               <TouchableOpacity
                 style={styles.selectButton}
+                disabled={isWeb && saving}
+                accessibilityRole="button" accessibilityLabel="Chọn thành phố"
                 onPress={() => setCityModalVisible(true)}
               >
                 <Text style={city ? styles.selectText : styles.selectPlaceholder}>
@@ -390,6 +417,7 @@ export default function EditCompanyScreen() {
 
             <FormField label="Địa chỉ" icon="home-outline">
               <TextInput
+                editable={!isWeb || !saving}
                 style={styles.input}
                 value={address}
                 onChangeText={setAddress}
@@ -401,11 +429,12 @@ export default function EditCompanyScreen() {
           </View>
 
           {/* Liên hệ */}
-          <View style={styles.section}>
+          <View style={[styles.section, isWeb && web.section]}>
             <Text style={styles.sectionTitle}>Liên hệ</Text>
 
             <FormField label="Email" icon="mail-outline">
               <TextInput
+                editable={!isWeb || !saving}
                 style={styles.input}
                 value={email}
                 onChangeText={setEmail}
@@ -419,6 +448,7 @@ export default function EditCompanyScreen() {
 
             <FormField label="Số điện thoại" icon="call-outline">
               <TextInput
+                editable={!isWeb || !saving}
                 style={styles.input}
                 value={phone}
                 onChangeText={setPhone}
@@ -431,6 +461,7 @@ export default function EditCompanyScreen() {
 
             <FormField label="Chức vụ người liên hệ" icon="person-outline">
               <TextInput
+                editable={!isWeb || !saving}
                 style={styles.input}
                 value={contactPosition}
                 onChangeText={setContactPosition}
@@ -442,11 +473,12 @@ export default function EditCompanyScreen() {
           </View>
 
           {/* Mạng xã hội & website */}
-          <View style={styles.section}>
+          <View style={[styles.section, isWeb && web.section]}>
             <Text style={styles.sectionTitle}>Website & mạng xã hội</Text>
 
             <FormField label="Website" icon="link-outline">
               <TextInput
+                editable={!isWeb || !saving}
                 style={styles.input}
                 value={website}
                 onChangeText={setWebsite}
@@ -460,6 +492,7 @@ export default function EditCompanyScreen() {
 
             <FormField label="Facebook" icon="logo-facebook">
               <TextInput
+                editable={!isWeb || !saving}
                 style={styles.input}
                 value={facebookUrl}
                 onChangeText={setFacebookUrl}
@@ -473,6 +506,7 @@ export default function EditCompanyScreen() {
 
             <FormField label="LinkedIn" icon="logo-linkedin">
               <TextInput
+                editable={!isWeb || !saving}
                 style={styles.input}
                 value={linkedinUrl}
                 onChangeText={setLinkedinUrl}
@@ -486,11 +520,12 @@ export default function EditCompanyScreen() {
           </View>
 
           {/* Giới thiệu */}
-          <View style={styles.section}>
+          <View style={[styles.section, isWeb && web.section]}>
             <Text style={styles.sectionTitle}>Giới thiệu công ty</Text>
 
             <FormField label="Mô tả" icon="document-text-outline">
               <TextInput
+                editable={!isWeb || !saving}
                 style={[styles.input, styles.textArea]}
                 value={description}
                 onChangeText={setDescription}
@@ -504,6 +539,8 @@ export default function EditCompanyScreen() {
             </FormField>
           </View>
 
+          </View>
+          </View>
           {/* Bottom spacing với safe area */}
           <View style={{ height: 40 + insets.bottom }} />
         </ScrollView>
@@ -516,8 +553,8 @@ export default function EditCompanyScreen() {
         animationType="slide"
         onRequestClose={() => setCityModalVisible(false)}
       >
-        <View style={styles.modalOverlay}>
-          <View style={styles.modalContent}>
+        <View style={[styles.modalOverlay, isWeb && web.overlay]}>
+          <View style={[styles.modalContent, isWeb && web.dialog]}>
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>Chọn thành phố</Text>
               <TouchableOpacity onPress={() => setCityModalVisible(false)} hitSlop={8}>
@@ -765,4 +802,10 @@ const styles = StyleSheet.create({
   cityItemActive: { backgroundColor: '#EEF2FF' },
   cityItemText: { fontSize: 15, color: '#374151' },
   cityItemTextActive: { color: '#4F46E5', fontWeight: '600' },
+});
+
+// Web-only overrides. Native keeps the existing form and image-picker behavior.
+const web = StyleSheet.create({
+ page: { flex: 1, backgroundColor: '#F4F6FB' }, header: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 14, paddingHorizontal: 24, paddingVertical: 18, backgroundColor: '#fff', borderBottomWidth: 1, borderBottomColor: '#E2E8F0' }, back: { minHeight: 44, minWidth: 44, alignItems: 'center', justifyContent: 'center', borderRadius: 12, backgroundColor: '#F8FAFC' }, heading: { flex: 1, minWidth: 180 }, eyebrow: { color: '#64748B', fontSize: 10, fontWeight: '700', letterSpacing: 1, marginBottom: 6 }, title: { fontSize: 23, color: '#17223B', fontWeight: '700' }, save: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, minHeight: 44, borderRadius: 12, paddingHorizontal: 18, backgroundColor: '#4F46E5' }, saveText: { color: '#fff', fontSize: 14, fontWeight: '600' }, disabled: { opacity: 0.55 },
+ content: { width: '100%', maxWidth: webLayout.form, alignSelf: 'center', padding: 20 }, intro: { marginBottom: 24 }, introTitle: { fontSize: 21, fontWeight: '700', color: '#17223B', marginBottom: 8 }, hint: { color: '#64748B', fontSize: 13, lineHeight: 22 }, columns: { flexDirection: 'row', alignItems: 'flex-start', gap: 24 }, side: { width: 330, minWidth: 0 }, main: { flex: 1, minWidth: 0 }, section: { marginHorizontal: 0, marginTop: 0, marginBottom: 20, padding: 22, borderWidth: 1, borderColor: '#E2E8F0', borderRadius: 16, shadowOpacity: 0, elevation: 0 }, overlay: { justifyContent: 'center', alignItems: 'center', padding: 20 }, dialog: { width: '100%', maxWidth: 520, borderRadius: 18 }, error: { color: '#B91C1C', padding: 20, textAlign: 'center' },
 });

@@ -1,5 +1,5 @@
 import { Alert } from '@/utils/feedback';
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useRef } from 'react';
 import {
   View,
   Text,
@@ -12,18 +12,22 @@ import {
   Modal,
   TextInput,
   KeyboardAvoidingView,
+  useWindowDimensions,
 } from 'react-native';
 import { useNavigation, useRoute, useFocusEffect } from '@react-navigation/native';
 import type { RouteProp } from '@react-navigation/native';
 import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import type { RootStackParamList, ApplicationDetailResponse } from '@/types';
 import { getApplicationDetail, updateApplicationStatus } from '@/services/applicationService';
-import { downloadToDevice, openCv } from '@/utils/download';
+import { downloadToDevice } from '@/utils/download';
 import { getCityLabel } from '@/constants/cities';
 import { Ionicons } from '@expo/vector-icons';
 import { WebView } from 'react-native-webview';
 import { formatAppliedAt } from '@/utils/format';
 
+import { webLayout } from '@/config/layout';
+
+const isWeb = Platform.OS === 'web';
 type ApplicantDetailNav = NativeStackNavigationProp<RootStackParamList, 'ApplicantDetail'>;
 
 // Nhãn + màu cho từng trạng thái đơn (khớp ApplicationStatus BE)
@@ -59,9 +63,19 @@ function buildCvPreviewUri(cvUrl: string): string {
 }
 
 export default function ApplicantDetailScreen() {
-  const navigation = useNavigation<ApplicantDetailNav>();
   const route = useRoute<RouteProp<RootStackParamList, 'ApplicantDetail'>>();
   const { applicationId } = route.params;
+  return <ApplicationDetail key={applicationId} applicationId={applicationId} />;
+}
+
+function ApplicationDetail({ applicationId }: { applicationId: number }) {
+  const navigation = useNavigation<ApplicantDetailNav>();
+  const { width } = useWindowDimensions();
+  const wide = isWeb && width >= webLayout.desktop;
+  const compact = isWeb && width < webLayout.tablet;
+  const [failedAvatar, setFailedAvatar] = useState<string | null>(null);
+  const request = useRef(0);
+  const saving = useRef(false);
 
   const [detail, setDetail] = useState<ApplicationDetailResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -84,11 +98,17 @@ export default function ApplicantDetailScreen() {
   const [selectedStatus, setSelectedStatus] = useState<string | null>(null);
   const [rejectedReason, setRejectedReason] = useState('');
 
+  const [noteOnly, setNoteOnly] = useState(false);
+  const [note, setNote] = useState('');
+  const [saveError, setSaveError] = useState('');
+
   const fetchDetail = useCallback(async () => {
+    const id = ++request.current;
     setLoading(true);
     setError('');
     try {
       const data = await getApplicationDetail(applicationId);
+      if (id !== request.current) return;
       setDetail(data);
       // Mỗi lần fetch thành công (kể cả khi quay về từ màn khác):
       //   1. Reset webViewError → nếu lần trước bị lỗi preview, cho phép thử lại
@@ -97,16 +117,22 @@ export default function ApplicantDetailScreen() {
       setWebViewError(false);
       setCvKey((k) => k + 1);
     } catch (err: any) {
+      if (id !== request.current) return;
+      if ([401, 403, 404].includes(err.response?.status)) {
+        setDetail(null);
+        setStatusModalVisible(false);
+      }
       setError(err.response?.data?.message || 'Không thể tải thông tin ứng viên');
     } finally {
-      setLoading(false);
+      if (id === request.current) setLoading(false);
     }
   }, [applicationId]);
 
-  // useFocusEffect: refetch mỗi khi quay về (sau khi đổi trạng thái đơn sau này)
+  // Đọc lại quyền xem hồ sơ và trạng thái khi quay lại màn hình.
   useFocusEffect(
-    React.useCallback(() => {
-      fetchDetail();
+    useCallback(() => {
+      void fetchDetail();
+      return () => { request.current += 1; };
     }, [fetchDetail]),
   );
 
@@ -121,11 +147,22 @@ export default function ApplicantDetailScreen() {
   };
 
   /** Mở modal đổi trạng thái — reset lựa chọn cũ (nếu có). */
-  const openStatusModal = () => {
+  const openStatusModal = (editNote = false) => {
+    setNoteOnly(editNote);
+    setSaveError('');
+    setNote(detail?.recruiterNote ?? '');
     setSelectedStatus(detail?.status ?? null);
     setRejectedReason('');
     setStatusModalVisible(true);
   };
+
+  const closeModal = () => {
+    if (!saving.current) setStatusModalVisible(false);
+  };
+  const unchanged = noteOnly
+    ? note.trim() === (detail?.recruiterNote ?? '').trim()
+    : selectedStatus === detail?.status;
+  const disabled = statusUpdating || unchanged || loading;
 
   /**
    * handleConfirmStatus — Xác nhận đổi trạng thái.
@@ -133,30 +170,49 @@ export default function ApplicantDetailScreen() {
    * - Gọi PATCH /applications/{id}/status → cập nhật detail ngay (badge đổi màu)
    */
   const handleConfirmStatus = async () => {
-    if (!detail || !selectedStatus || statusUpdating) return;
-    // REJECTED bắt buộc lý do — chặn client trước, BE chặn lần nữa
-    if (selectedStatus === 'REJECTED' && !rejectedReason.trim()) {
-      Alert.alert('Thiếu lý do', 'Vui lòng nhập lý do từ chối trước khi xác nhận.');
-      return;
-    }
-    if (selectedStatus === detail.status) {
-      setStatusModalVisible(false);
+    if (!detail || !selectedStatus || disabled || saving.current) return;
+    // Khi chỉ sửa ghi chú, API vẫn yêu cầu trạng thái và lý do từ chối cũ.
+    const reason = noteOnly ? detail.rejectedReason : rejectedReason.trim();
+    if (selectedStatus === 'REJECTED' && !reason?.trim()) {
+      const message = 'Vui lòng nhập lý do từ chối trước khi xác nhận.';
+      if (isWeb) setSaveError(message);
+      else Alert.alert('Thiếu lý do', message);
       return;
     }
 
+    saving.current = true;
     setStatusUpdating(true);
+    setSaveError('');
     try {
-      // Dùng applicationId từ route (an toàn hơn detail.id — tránh detail stale)
+      // API ghi chú cũng ghi trạng thái. Tránh gửi lại quyết định cũ từ tab khác.
+      if (noteOnly) {
+        const latest = await getApplicationDetail(applicationId);
+        if (latest.status !== detail.status || latest.recruiterNote !== detail.recruiterNote ||
+            latest.rejectedReason !== detail.rejectedReason) {
+          setDetail(latest);
+          setStatusModalVisible(false);
+          Alert.alert('Đơn đã thay đổi', 'Ghi chú chưa được lưu. Hãy kiểm tra lại thông tin mới nhất.');
+          return;
+        }
+      }
       const updated = await updateApplicationStatus(applicationId, {
         status: selectedStatus,
-        rejectedReason: selectedStatus === 'REJECTED' ? rejectedReason.trim() : undefined,
+        rejectedReason: selectedStatus === 'REJECTED' ? reason ?? undefined : undefined,
+        recruiterNote: noteOnly ? note.trim() : undefined,
       });
-      setDetail(updated);        // badge trạng thái trên màn đổi ngay
+      setDetail(updated);
       setStatusModalVisible(false);
-      Alert.alert('Thành công', 'Đã cập nhật trạng thái ứng viên.');
+      Alert.alert('Thành công', noteOnly ? 'Đã lưu ghi chú.' : 'Đã cập nhật trạng thái ứng viên.');
     } catch (err: any) {
-      Alert.alert('Lỗi', err.response?.data?.message || 'Không thể cập nhật trạng thái');
+      const message = err.response?.data?.message || 'Không thể lưu thay đổi. Vui lòng thử lại.';
+      if ([401, 403, 404].includes(err.response?.status)) {
+        setStatusModalVisible(false);
+        setDetail(null);
+        setError(message);
+      } else if (isWeb) setSaveError(message);
+      else Alert.alert('Lỗi', message);
     } finally {
+      saving.current = false;
       setStatusUpdating(false);
     }
   };
@@ -193,260 +249,305 @@ export default function ApplicantDetailScreen() {
 
   const statusMeta = STATUS_META[detail.status] ?? { label: detail.status, bg: '#F3F4F6', text: '#6B7280' };
   const isPrivate = !detail.isPublic;
-  const displayName = detail.fullName || (isPrivate ? 'Ẩn thông tin' : 'Ứng viên');
+  const displayName = isPrivate ? 'Ẩn thông tin' : detail.fullName || 'Ứng viên';
+  const cardStyle = [styles.section, isWeb && web.card, compact && web.compactCard];
+  const badge = (
+    <View style={[styles.statusBadge, { backgroundColor: statusMeta.bg }]}>
+      <Text style={[styles.statusBadgeText, { color: statusMeta.text }]}>{statusMeta.label}</Text>
+    </View>
+  );
 
-  return (
-    <View style={styles.container}>
-      <Header navigation={navigation} />
+  const jobContext = (
+    <View style={styles.employeeMeta}>
+      <View style={styles.metaRow}>
+        <Ionicons name="briefcase-outline" size={15} color="#9CA3AF" />
+        <Text style={styles.metaValue}>
+          Ứng tuyển: {detail.jobTitle} · {detail.companyName}
+        </Text>
+      </View>
+      <View style={styles.metaRow}>
+        <Ionicons name="time-outline" size={15} color="#9CA3AF" />
+        <Text style={styles.metaValue}>{isWeb ? 'Ngày nộp' : 'Lúc'} {formatAppliedAt(detail.appliedAt)}</Text>
+      </View>
+      {isWeb && detail.reviewedAt && (
+        <Text style={web.date}>Đã xem xét lúc {formatAppliedAt(detail.reviewedAt)}</Text>
+      )}
+      {isWeb && detail.respondedAt && (
+        <Text style={web.date}>Đã phản hồi lúc {formatAppliedAt(detail.respondedAt)}</Text>
+      )}
+    </View>
+  );
 
-      <ScrollView
-        style={styles.scrollView}
-        contentContainerStyle={styles.scrollContent}
-        showsVerticalScrollIndicator={false}
-      >
-        {/* ===== Thông tin ứng viên ===== */}
-        <View style={styles.employeeCard}>
-          <View style={styles.employeeRow}>
-            {/* Avatar */}
-            {detail.avatarUrl ? (
-              <Image source={{ uri: detail.avatarUrl }} style={styles.avatarImage} />
+  const candidate = (
+    <View style={[styles.employeeCard, isWeb && web.card, compact && web.compactCard]}>
+      <View style={styles.employeeRow}>
+        {/* Avatar */}
+        {!isPrivate && detail.avatarUrl && failedAvatar !== detail.avatarUrl ? (
+          <Image source={{ uri: detail.avatarUrl }} style={styles.avatarImage} onError={() => setFailedAvatar(detail.avatarUrl)} />
+        ) : (
+          <View style={[styles.avatarWrap, isPrivate && styles.avatarPrivate]}>
+            {isPrivate ? (
+              <Ionicons name="eye-off-outline" size={22} color="#9CA3AF" />
             ) : (
-              <View style={[styles.avatarWrap, isPrivate && styles.avatarPrivate]}>
-                {isPrivate ? (
-                  <Ionicons name="eye-off-outline" size={22} color="#9CA3AF" />
-                ) : (
-                  <Text style={styles.avatarText} numberOfLines={1}>{displayName[0] ?? '?'}</Text>
-                )}
-              </View>
+              <Text style={styles.avatarText} numberOfLines={1}>{displayName[0] ?? '?'}</Text>
             )}
-
-            <View style={styles.employeeInfo}>
-              <Text style={styles.employeeName} numberOfLines={1}>{displayName}</Text>
-              {detail.title ? <Text style={styles.employeeTitle}>{detail.title}</Text> : null}
-              {isPrivate && (
-                <Text style={styles.privateHint}>Ứng viên ẩn thông tin cá nhân</Text>
-              )}
-            </View>
-
-            {/* Badge trạng thái đơn */}
-            <View style={[styles.statusBadge, { backgroundColor: statusMeta.bg }]}>
-              <Text style={[styles.statusBadgeText, { color: statusMeta.text }]}>{statusMeta.label}</Text>
-            </View>
-          </View>
-
-          {/* Thông tin liên hệ — Ẩn toàn bộ nếu profile private */}
-          {!isPrivate && (
-            <View style={styles.employeeMeta}>
-              {detail.email ? (
-                <View style={styles.metaRow}>
-                  <Ionicons name="mail-outline" size={15} color="#9CA3AF" />
-                  <Text style={styles.metaValue}>{detail.email}</Text>
-                </View>
-              ) : null}
-              {detail.phone ? (
-                <View style={styles.metaRow}>
-                  <Ionicons name="call-outline" size={15} color="#9CA3AF" />
-                  <Text style={styles.metaValue}>{detail.phone}</Text>
-                </View>
-              ) : null}
-              {detail.city ? (
-                <View style={styles.metaRow}>
-                  <Ionicons name="location-outline" size={15} color="#9CA3AF" />
-                  <Text style={styles.metaValue}>{getCityLabel(detail.city)}</Text>
-                </View>
-              ) : null}
-            </View>
-          )}
-
-          {/* Job context + thời gian - KHÔNG phải thông tin cá nhân nên hiển thị
-              CẢ khi profile private (BE trả job context không filter privacy) */}
-          <View style={styles.employeeMeta}>
-            <View style={styles.metaRow}>
-              <Ionicons name="briefcase-outline" size={15} color="#9CA3AF" />
-              <Text style={styles.metaValue}>
-                Ứng tuyển: {detail.jobTitle} · {detail.companyName}
-              </Text>
-            </View>
-            <View style={styles.metaRow}>
-              <Ionicons name="time-outline" size={15} color="#9CA3AF" />
-              <Text style={styles.metaValue}>Lúc {formatAppliedAt(detail.appliedAt)}</Text>
-            </View>
-          </View>
-
-          {/* Nút xem hồ sơ đầy đủ — CHỈ hiện khi profile PUBLIC:
-              GET /api/v1/employees/{id} trả 404 nếu ứng viên isPublic = false.
-              Profile đầy đủ bổ sung phần Chứng chỉ (certificates) mà
-              ApplicationDetailResponse không có. */}
-          {!isPrivate && (
-            <TouchableOpacity
-              style={styles.viewProfileBtn}
-              onPress={() => navigation.navigate('EmployeePublicProfile', {
-                employeeId: detail.employeeId,
-              })}
-              activeOpacity={0.8}
-            >
-              <Ionicons name="person-outline" size={16} color="#4F46E5" />
-              <Text style={styles.viewProfileBtnText}>Xem hồ sơ đầy đủ</Text>
-            </TouchableOpacity>
-          )}
-        </View>
-
-        {/* ===== Trạng thái đơn — COMPANY đổi trạng thái ===== */}
-        <View style={styles.section}>
-          <Text style={styles.sectionTitle}>Trạng thái đơn</Text>
-          <View style={styles.statusRow}>
-            <View style={[styles.statusBadge, { backgroundColor: statusMeta.bg }]}>
-              <Text style={[styles.statusBadgeText, { color: statusMeta.text }]}>{statusMeta.label}</Text>
-            </View>
-            {detail.status === 'REJECTED' && detail.rejectedReason ? (
-              <Text style={styles.rejectReason} numberOfLines={2}>
-                Lý do: {detail.rejectedReason}
-              </Text>
-            ) : null}
-          </View>
-
-          {detail.status === 'ACCEPTED' ? (
-            // ACCEPTED là quyết định cuối — BE chặn đổi trạng thái, UI cũng khoá
-            <View style={styles.finalNoteBox}>
-              <Ionicons name="checkmark-circle" size={16} color="#059669" />
-              <Text style={styles.finalNoteText}>
-                Ứng viên đã được chấp nhận — không thể thay đổi trạng thái.
-              </Text>
-            </View>
-          ) : (
-            <TouchableOpacity style={styles.changeStatusBtn} onPress={openStatusModal} activeOpacity={0.8}>
-              <Ionicons name="swap-horizontal" size={16} color="#fff" />
-              <Text style={styles.changeStatusBtnText}>Đổi trạng thái</Text>
-            </TouchableOpacity>
-          )}
-        </View>
-
-        {/* ===== CV của ứng viên ===== */}
-        <View style={styles.section}>
-          <View style={styles.sectionHeader}>
-            <Text style={styles.sectionTitle}>CV của ứng viên</Text>
-            {detail.cvUrl && (
-              <TouchableOpacity
-                style={styles.downloadBtn}
-                onPress={handleDownloadCv}
-                disabled={downloading}
-                activeOpacity={0.7}
-              >
-                {downloading ? (
-                  <ActivityIndicator size="small" color="#fff" />
-                ) : (
-                  <>
-                    <Ionicons name="download-outline" size={15} color="#fff" />
-                    <Text style={styles.downloadBtnText}>Tải xuống</Text>
-                  </>
-                )}
-              </TouchableOpacity>
-            )}
-          </View>
-
-          {detail.cvUrl ? (
-            <>
-              {/* Preview PDF ngay trong app:
-                  - iOS: WebView render PDF trực tiếp
-                  - Android: Google Docs viewer (WebView không render PDF native) */}
-              {Platform.OS === 'web' ? (
-                <TouchableOpacity
-                  accessibilityRole="button"
-                  accessibilityLabel="Mở CV PDF trong tab mới"
-                  style={[styles.downloadBtn, { alignSelf: 'flex-start', minHeight: 44 }]}
-                  onPress={() => {
-                    if (detail.cvUrl) {
-                      void openCv(detail.cvUrl).catch(() =>
-                        Alert.alert('Không thể mở CV', 'Vui lòng kiểm tra liên kết hoặc thử tải xuống.'));
-                    }
-                  }}
-                >
-                  <Ionicons name="open-outline" size={18} color="#fff" />
-                  <Text style={styles.downloadBtnText}>Xem CV trong tab mới</Text>
-                </TouchableOpacity>
-              ) : webViewError ? (
-                <View style={styles.noCvBox}>
-                  <Ionicons name="cloud-offline-outline" size={40} color="#D1D5DB" />
-                  <Text style={styles.noCvText}>Không thể hiển thị preview CV</Text>
-                  <Text style={styles.noCvSubText}>
-                    Hãy dùng nút "Tải xuống" để mở CV trên thiết bị.
-                  </Text>
-                </View>
-              ) : (
-                <>
-                  <View style={styles.webViewWrap}>
-                    <WebView
-                      key={`${detail.cvUrl}-${cvKey}`}
-                      source={{ uri: buildCvPreviewUri(detail.cvUrl) }}
-                      style={styles.webView}
-                      startInLoadingState
-                      renderLoading={() => (
-                        <View style={styles.webViewLoading}>
-                          <ActivityIndicator size="large" color="#4F46E5" />
-                          <Text style={styles.webViewLoadingText}>Đang tải CV...</Text>
-                        </View>
-                      )}
-                      onError={() => setWebViewError(true)}
-                    />
-                  </View>
-                  <Text style={styles.webViewHint}>
-                    {Platform.OS === 'android'
-                      ? 'Preview qua Google Docs — nếu không hiển thị, hãy dùng nút Tải xuống.'
-                      : 'Vuốt để xem toàn bộ CV.'}
-                  </Text>
-                </>
-              )}
-            </>
-          ) : (
-            <View style={styles.noCvBox}>
-              <Ionicons name="document-outline" size={40} color="#D1D5DB" />
-              <Text style={styles.noCvText}>Ứng viên này không đính kèm CV trong đơn</Text>
-            </View>
-          )}
-        </View>
-
-        {/* ===== Thư xin việc (nếu có) ===== */}
-        {detail.coverLetter ? (
-          <View style={styles.section}>
-            <Text style={styles.sectionTitle}>Thư xin việc</Text>
-            <Text style={styles.paragraph}>{detail.coverLetter}</Text>
-          </View>
-        ) : null}
-
-        {/* ===== Kỹ năng (nếu public + có) ===== */}
-        {!isPrivate && detail.skills && detail.skills.length > 0 && (
-          <View style={styles.section}>
-            <Text style={styles.sectionTitle}>Kỹ năng</Text>
-            <View style={styles.chipsWrap}>
-              {detail.skills.map((skill, index) => (
-                <View key={index} style={styles.chip}>
-                  <Text style={styles.chipText}>{skill}</Text>
-                </View>
-              ))}
-            </View>
           </View>
         )}
 
-        {/* Bottom spacing */}
-        <View style={{ height: 40 }} />
+        <View style={styles.employeeInfo}>
+          <Text style={styles.employeeName} numberOfLines={isWeb ? undefined : 1}>{displayName}</Text>
+          {!isPrivate && detail.title ? <Text style={styles.employeeTitle}>{detail.title}</Text> : null}
+          {isPrivate && (
+            <Text style={styles.privateHint}>Ứng viên ẩn thông tin cá nhân</Text>
+          )}
+        </View>
+
+        {!isWeb && badge}
+      </View>
+
+      {/* Thông tin liên hệ — Ẩn toàn bộ nếu profile private */}
+      {!isPrivate && (
+        <View style={styles.employeeMeta}>
+          {detail.email ? (
+            <View style={styles.metaRow}>
+              <Ionicons name="mail-outline" size={15} color="#9CA3AF" />
+              <Text style={styles.metaValue}>{detail.email}</Text>
+            </View>
+          ) : null}
+          {detail.phone ? (
+            <View style={styles.metaRow}>
+              <Ionicons name="call-outline" size={15} color="#9CA3AF" />
+              <Text style={styles.metaValue}>{detail.phone}</Text>
+            </View>
+          ) : null}
+          {detail.city ? (
+            <View style={styles.metaRow}>
+              <Ionicons name="location-outline" size={15} color="#9CA3AF" />
+              <Text style={styles.metaValue}>{getCityLabel(detail.city)}</Text>
+            </View>
+          ) : null}
+        </View>
+      )}
+
+      {!isWeb && jobContext}
+
+      {/* Nút xem hồ sơ đầy đủ — CHỈ hiện khi profile PUBLIC:
+          GET /api/v1/employees/{id} trả 404 nếu ứng viên isPublic = false.
+          Profile đầy đủ bổ sung phần Chứng chỉ (certificates) mà
+          ApplicationDetailResponse không có. */}
+      {!isPrivate && (
+        <TouchableOpacity
+          accessibilityRole="button"
+          style={styles.viewProfileBtn}
+          onPress={() => navigation.navigate('EmployeePublicProfile', {
+            employeeId: detail.employeeId,
+          })}
+          activeOpacity={0.8}
+        >
+          <Ionicons name="person-outline" size={16} color="#4F46E5" />
+          <Text style={styles.viewProfileBtnText}>Xem hồ sơ đầy đủ</Text>
+        </TouchableOpacity>
+      )}
+    </View>
+  );
+
+  const decision = (
+    <View style={cardStyle}>
+      <Text style={styles.sectionTitle}>Trạng thái đơn</Text>
+      <View style={[styles.statusRow, isWeb && web.stack]}>
+        {badge}
+        {detail.status === 'REJECTED' && detail.rejectedReason ? (
+          <Text style={[styles.rejectReason, isWeb && web.reason]} numberOfLines={isWeb ? undefined : 2}>
+            Lý do: {detail.rejectedReason}
+          </Text>
+        ) : null}
+      </View>
+
+      {detail.status === 'ACCEPTED' ? (
+        // ACCEPTED là quyết định cuối — BE chặn đổi trạng thái, UI cũng khoá
+        <View style={styles.finalNoteBox}>
+          <Ionicons name="checkmark-circle" size={16} color="#059669" />
+          <Text style={styles.finalNoteText}>
+            Ứng viên đã được chấp nhận — không thể thay đổi trạng thái.
+          </Text>
+        </View>
+      ) : detail.status === 'CANCELLED' ? null : (
+        <TouchableOpacity accessibilityRole="button" disabled={loading} style={styles.changeStatusBtn} onPress={() => openStatusModal()} activeOpacity={0.8}>
+          <Ionicons name="swap-horizontal" size={16} color="#fff" />
+          <Text style={styles.changeStatusBtnText}>Đổi trạng thái</Text>
+        </TouchableOpacity>
+      )}
+    </View>
+  );
+
+  const review = (
+    <>
+      {isWeb && (
+        <View style={cardStyle}>
+          <Text style={web.cardTitle}>Thông tin ứng tuyển</Text>
+          {jobContext}
+        </View>
+      )}
+      {decision}
+      {isWeb && detail.status !== 'CANCELLED' && (
+        <View style={cardStyle}>
+          <Text style={styles.sectionTitle}>Ghi chú nội bộ</Text>
+          <Text style={styles.paragraph}>{detail.recruiterNote || 'Chưa có ghi chú.'}</Text>
+          <TouchableOpacity accessibilityRole="button" style={styles.viewProfileBtn}
+            disabled={loading} onPress={() => openStatusModal(true)}>
+            <Ionicons name="create-outline" size={16} color="#4F46E5" />
+            <Text style={styles.viewProfileBtnText}>{detail.recruiterNote ? 'Sửa ghi chú' : 'Thêm ghi chú'}</Text>
+          </TouchableOpacity>
+        </View>
+      )}
+    </>
+  );
+
+  const documents = (
+    <>
+      {/* ===== CV của ứng viên ===== */}
+      <View style={cardStyle}>
+        <View style={[styles.sectionHeader, isWeb && web.cvHeader]}>
+          <Text style={styles.sectionTitle}>CV của ứng viên</Text>
+          {!!detail.cvUrl && (
+            <TouchableOpacity
+              accessibilityRole="button"
+              accessibilityLabel="Tải xuống CV"
+              style={[styles.downloadBtn, isWeb && web.download]}
+              onPress={handleDownloadCv}
+              disabled={downloading}
+              activeOpacity={0.7}
+            >
+              {downloading ? (
+                <ActivityIndicator size="small" color="#fff" />
+              ) : (
+                <>
+                  <Ionicons name="download-outline" size={15} color="#fff" />
+                  <Text style={styles.downloadBtnText}>Tải xuống</Text>
+                </>
+              )}
+            </TouchableOpacity>
+          )}
+        </View>
+
+        {detail.cvUrl ? (
+          <>
+            {/* Preview PDF ngay trong app:
+                - iOS: WebView render PDF trực tiếp
+                - Android: Google Docs viewer (WebView không render PDF native) */}
+            {isWeb ? (
+              <CvPreview key={detail.cvUrl} url={detail.cvUrl} />
+            ) : webViewError ? (
+              <View style={styles.noCvBox}>
+                <Ionicons name="cloud-offline-outline" size={40} color="#D1D5DB" />
+                <Text style={styles.noCvText}>Không thể hiển thị preview CV</Text>
+                <Text style={styles.noCvSubText}>
+                  Hãy dùng nút "Tải xuống" để mở CV trên thiết bị.
+                </Text>
+              </View>
+            ) : (
+              <>
+                <View style={styles.webViewWrap}>
+                  <WebView
+                    key={`${detail.cvUrl}-${cvKey}`}
+                    source={{ uri: buildCvPreviewUri(detail.cvUrl) }}
+                    style={styles.webView}
+                    startInLoadingState
+                    renderLoading={() => (
+                      <View style={styles.webViewLoading}>
+                        <ActivityIndicator size="large" color="#4F46E5" />
+                        <Text style={styles.webViewLoadingText}>Đang tải CV...</Text>
+                      </View>
+                    )}
+                    onError={() => setWebViewError(true)}
+                  />
+                </View>
+                <Text style={styles.webViewHint}>
+                  {Platform.OS === 'android'
+                    ? 'Preview qua Google Docs — nếu không hiển thị, hãy dùng nút Tải xuống.'
+                    : 'Vuốt để xem toàn bộ CV.'}
+                </Text>
+              </>
+            )}
+          </>
+        ) : (
+          <View style={styles.noCvBox}>
+            <Ionicons name="document-outline" size={40} color="#D1D5DB" />
+            <Text style={styles.noCvText}>Ứng viên này không đính kèm CV trong đơn</Text>
+          </View>
+        )}
+      </View>
+
+      {/* ===== Thư xin việc (nếu có) ===== */}
+      {detail.coverLetter ? (
+        <View style={cardStyle}>
+          <Text style={styles.sectionTitle}>Thư xin việc</Text>
+          <Text style={styles.paragraph}>{detail.coverLetter}</Text>
+        </View>
+      ) : null}
+
+      {/* ===== Kỹ năng (nếu public + có) ===== */}
+      {!isPrivate && detail.skills && detail.skills.length > 0 && (
+        <View style={cardStyle}>
+          <Text style={styles.sectionTitle}>Kỹ năng</Text>
+          <View style={styles.chipsWrap}>
+            {detail.skills.map((skill, index) => (
+              <View key={index} style={[styles.chip, isWeb && web.chip]}>
+                <Text style={styles.chipText}>{skill}</Text>
+              </View>
+            ))}
+          </View>
+        </View>
+      )}
+    </>
+  );
+
+  return (
+    <View style={styles.container}>
+      {!isWeb && <Header navigation={navigation} />}
+      <ScrollView
+        style={styles.scrollView}
+        contentContainerStyle={[styles.scrollContent, isWeb && web.page, compact && web.compact]}
+        showsVerticalScrollIndicator={isWeb}
+      >
+        {isWeb && (
+          <>
+            <Header navigation={navigation} jobId={detail.jobId}>
+              {loading ? <ActivityIndicator color="#4F46E5" /> : badge}
+            </Header>
+            {!!error && (
+              <TouchableOpacity accessibilityRole="button" onPress={fetchDetail}>
+                <Text style={web.error}>{error} · Thử lại</Text>
+              </TouchableOpacity>
+            )}
+          </>
+        )}
+        <View style={wide && web.columns}>
+          <View style={wide && web.content}>
+            {candidate}
+            {!wide && review}
+            {documents}
+          </View>
+          {wide && <View style={web.sidebar}>{review}</View>}
+        </View>
       </ScrollView>
 
       {/* ===== Modal đổi trạng thái đơn ===== */}
       <Modal
         visible={statusModalVisible}
         transparent
-        animationType="slide"
-        onRequestClose={() => setStatusModalVisible(false)}
+        animationType={isWeb ? 'fade' : 'slide'}
+        onRequestClose={closeModal}
       >
         <KeyboardAvoidingView
-          style={styles.modalOverlay}
+          style={[styles.modalOverlay, isWeb && web.overlay]}
           behavior={Platform.OS === 'ios' ? 'padding' : undefined}
         >
-          <View style={styles.modalCard}>
+          <View style={[styles.modalCard, isWeb && web.dialog]}>
             {/* Header modal */}
             <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Đổi trạng thái đơn</Text>
-              <TouchableOpacity onPress={() => setStatusModalVisible(false)} hitSlop={8}>
+              <Text style={styles.modalTitle}>{noteOnly ? 'Ghi chú nội bộ' : 'Đổi trạng thái đơn'}</Text>
+              <TouchableOpacity accessibilityRole="button" accessibilityLabel="Đóng" disabled={statusUpdating} onPress={closeModal} hitSlop={8}>
                 <Ionicons name="close" size={22} color="#9CA3AF" />
               </TouchableOpacity>
             </View>
@@ -454,74 +555,106 @@ export default function ApplicantDetailScreen() {
               Trạng thái hiện tại: <Text style={{ fontWeight: '700' }}>{statusMeta.label}</Text>
             </Text>
 
-            {/* Danh sách trạng thái có thể chọn */}
-            <View style={styles.statusList}>
-              {STATUS_OPTIONS.map((opt) => {
-                const active = selectedStatus === opt.value;
-                const isCurrent = detail.status === opt.value;
-                return (
-                  <TouchableOpacity
-                    key={opt.value}
-                    style={[styles.statusOption, active && styles.statusOptionActive]}
-                    onPress={() => setSelectedStatus(opt.value)}
-                    activeOpacity={0.7}
-                  >
-                    <View style={[styles.statusRadio, active && { borderColor: opt.color }]}>
-                      {active ? <View style={[styles.statusRadioDot, { backgroundColor: opt.color }]} /> : null}
-                    </View>
-                    <View style={{ flex: 1 }}>
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                        <Text style={[styles.statusOptionLabel, active && { color: opt.color }]}>
-                          {opt.label}
-                        </Text>
-                        {isCurrent && (
-                          <Text style={[styles.statusCurrentTag, { color: opt.color, borderColor: opt.color }]}>
-                            hiện tại
-                          </Text>
-                        )}
-                      </View>
-                      <Text style={styles.statusOptionDesc}>{opt.desc}</Text>
-                    </View>
-                  </TouchableOpacity>
-                );
-              })}
-            </View>
-
-            {/* Chọn REJECTED → bắt buộc nhập lý do */}
-            {selectedStatus === 'REJECTED' && (
-              <View style={styles.reasonBox}>
-                <Text style={styles.reasonLabel}>Lý do từ chối <Text style={{ color: '#DC2626' }}>*</Text></Text>
+            <ScrollView style={styles.modalScroll} keyboardShouldPersistTaps="handled">
+              {noteOnly ? (
                 <TextInput
                   style={styles.reasonInput}
-                  value={rejectedReason}
-                  onChangeText={setRejectedReason}
-                  placeholder="Nhập lý do từ chối (ví dụ: Chưa phù hợp với yêu cầu vị trí)"
-                  placeholderTextColor="#9CA3AF"
+                  accessibilityLabel="Ghi chú nội bộ"
+                  placeholder="Nhập ghi chú về hồ sơ"
+                  value={note}
                   multiline
-                  maxLength={500}
+                  editable={!statusUpdating}
+                  onChangeText={(value) => { setNote(value); setSaveError(''); }}
                 />
-              </View>
+              ) : (
+                <>
+                  {/* Danh sách trạng thái có thể chọn */}
+                  <View style={styles.statusList}>
+                    {STATUS_OPTIONS.map((opt) => {
+                      const active = selectedStatus === opt.value;
+                      const isCurrent = detail.status === opt.value;
+                      return (
+                        <TouchableOpacity
+                          key={opt.value}
+                          accessibilityRole="radio"
+                          accessibilityState={{ checked: active }}
+                          disabled={statusUpdating}
+                          style={[styles.statusOption, active && styles.statusOptionActive]}
+                          onPress={() => { setSelectedStatus(opt.value); setSaveError(''); }}
+                          activeOpacity={0.7}
+                        >
+                          <View style={[styles.statusRadio, active && { borderColor: opt.color }]}>
+                            {active ? <View style={[styles.statusRadioDot, { backgroundColor: opt.color }]} /> : null}
+                          </View>
+                          <View style={{ flex: 1 }}>
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                              <Text style={[styles.statusOptionLabel, active && { color: opt.color }]}>
+                                {opt.label}
+                              </Text>
+                              {isCurrent && (
+                                <Text style={[styles.statusCurrentTag, { color: opt.color, borderColor: opt.color }]}>
+                                  hiện tại
+                                </Text>
+                              )}
+                            </View>
+                            <Text style={styles.statusOptionDesc}>{opt.desc}</Text>
+                          </View>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </View>
+
+                  {/* Chọn REJECTED → bắt buộc nhập lý do */}
+                  {selectedStatus === 'REJECTED' && !unchanged && (
+                    <View style={styles.reasonBox}>
+                      <Text style={styles.reasonLabel}>Lý do từ chối <Text style={{ color: '#DC2626' }}>*</Text></Text>
+                      <TextInput
+                        style={styles.reasonInput}
+                        value={rejectedReason}
+                        editable={!statusUpdating}
+                        accessibilityLabel="Lý do từ chối"
+                        onChangeText={(value) => { setRejectedReason(value); setSaveError(''); }}
+                        placeholder="Nhập lý do từ chối (ví dụ: Chưa phù hợp với yêu cầu vị trí)"
+                        placeholderTextColor="#9CA3AF"
+                        multiline
+                        maxLength={500}
+                      />
+                    </View>
+                  )}
+                </>
+              )}
+            </ScrollView>
+            {isWeb && !noteOnly && !unchanged && (selectedStatus === 'ACCEPTED' || selectedStatus === 'REJECTED') && (
+              <Text style={web.warning}>
+                {selectedStatus === 'ACCEPTED'
+                  ? 'Xác nhận sẽ gửi email cho ứng viên. Sau khi nhận, bạn không thể đổi trạng thái.'
+                  : 'Xác nhận sẽ gửi email từ chối cho ứng viên.'}
+              </Text>
             )}
+            {!!saveError && <Text accessibilityRole="alert" style={web.error}>{saveError}</Text>}
 
             {/* Nút hành động */}
             <View style={styles.modalActions}>
               <TouchableOpacity
+                accessibilityRole="button"
+                disabled={statusUpdating}
                 style={styles.modalCancelBtn}
-                onPress={() => setStatusModalVisible(false)}
+                onPress={closeModal}
                 activeOpacity={0.7}
               >
                 <Text style={styles.modalCancelText}>Huỷ</Text>
               </TouchableOpacity>
               <TouchableOpacity
-                style={[styles.modalConfirmBtn, statusUpdating && styles.btnDisabled]}
+                accessibilityRole="button"
+                style={[styles.modalConfirmBtn, disabled && styles.btnDisabled]}
                 onPress={handleConfirmStatus}
-                disabled={statusUpdating}
+                disabled={disabled}
                 activeOpacity={0.8}
               >
                 {statusUpdating ? (
                   <ActivityIndicator size="small" color="#fff" />
                 ) : (
-                  <Text style={styles.modalConfirmText}>Xác nhận</Text>
+                  <Text style={styles.modalConfirmText}>{noteOnly ? 'Lưu ghi chú' : 'Xác nhận'}</Text>
                 )}
               </TouchableOpacity>
             </View>
@@ -532,22 +665,84 @@ export default function ApplicantDetailScreen() {
   );
 }
 
-/** Header chung — nút back + title */
-function Header({ navigation }: { navigation: ApplicantDetailNav }) {
+function Header({ navigation, jobId, children }: {
+  navigation: ApplicantDetailNav;
+  jobId?: number;
+  children?: React.ReactNode;
+}) {
+  const goBack = () => {
+    if (navigation.canGoBack()) navigation.goBack();
+    else if (jobId) navigation.navigate('Applicants', { jobId });
+    else navigation.navigate('JobManage');
+  };
+
   return (
-    <View style={styles.header}>
-      <TouchableOpacity onPress={() => navigation.goBack()} style={styles.backButton}>
-        <Ionicons name="arrow-back" size={24} color="#fff" />
+    <View style={[styles.header, isWeb && web.header]}>
+      <TouchableOpacity accessibilityRole="button" accessibilityLabel="Quay lại"
+        onPress={goBack} style={[styles.backButton, isWeb && web.back]}>
+        <Ionicons name="arrow-back" size={24} color={isWeb ? '#4F46E5' : '#fff'} />
       </TouchableOpacity>
-      <Text style={styles.headerTitle}>Hồ sơ ứng viên</Text>
-      <View style={styles.backButton} />
+      <Text style={[styles.headerTitle, isWeb && web.title]}>Hồ sơ ứng viên</Text>
+      {isWeb ? children : <View style={styles.backButton} />}
     </View>
   );
 }
 
-// ============================================================
-//  STYLES
-// ============================================================
+// Chỉ mount trên web. Thu hồi URL cả khi người dùng rời màn hình lúc PDF đang tải.
+function CvPreview({ url }: { url: string }) {
+  const [src, setSrc] = useState('');
+  const [failed, setFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const supported = typeof navigator !== 'undefined' &&
+    (!('pdfViewerEnabled' in navigator) || navigator.pdfViewerEnabled !== false);
+
+  useFocusEffect(useCallback(() => {
+    if (!supported) return;
+    let active = true;
+    let preview = '';
+    setFailed(false);
+    setSrc('');
+    void import('@/utils/download.web')
+      .then(({ fetchPdf }) => fetchPdf(url))
+      .then((href) => {
+        if (!active) {
+          URL.revokeObjectURL(href);
+          return;
+        }
+        preview = href;
+        setSrc(href);
+      })
+      .catch(() => { if (active) setFailed(true); });
+    return () => {
+      active = false;
+      if (preview) URL.revokeObjectURL(preview);
+    };
+  }, [url, retry, supported]));
+
+  return (
+    <View style={web.preview}>
+      {!supported || failed ? (
+        <View style={styles.noCvBox}>
+          <Text style={styles.noCvText}>
+            {supported
+              ? 'Không tải được CV. Vui lòng kiểm tra kết nối và thử lại.'
+              : 'Hãy bật tính năng xem PDF trong trình duyệt rồi tải lại trang.'}
+          </Text>
+          {failed && (
+            <TouchableOpacity accessibilityRole="button" style={styles.retryButton} onPress={() => setRetry(n => n + 1)}>
+              <Text style={styles.retryText}>Thử lại</Text>
+            </TouchableOpacity>
+          )}
+        </View>
+      ) : src ? (
+        <iframe title="Xem trước CV ứng viên" src={src + '#toolbar=0&view=FitH'}
+          style={{ display: 'block', width: '100%', height: '75vh', minHeight: 420, border: 0 }} />
+      ) : (
+        <ActivityIndicator accessibilityLabel="Đang tải CV" color="#4F46E5" />
+      )}
+    </View>
+  );
+}
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: '#F9FAFB' },
@@ -768,6 +963,7 @@ const styles = StyleSheet.create({
     paddingBottom: 32,
     maxHeight: '85%',
   },
+  modalScroll: { flexGrow: 0, flexShrink: 1 },
   modalHeader: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -852,4 +1048,39 @@ const styles = StyleSheet.create({
   },
   modalConfirmText: { fontSize: 14, fontWeight: '600', color: '#fff' },
   btnDisabled: { opacity: 0.6 },
+});
+
+const web = StyleSheet.create({
+  page: { width: '100%', maxWidth: webLayout.form, alignSelf: 'center', padding: webLayout.gutter },
+  compact: { padding: 12 },
+  header: {
+    backgroundColor: 'transparent', paddingHorizontal: 0, paddingTop: 4, paddingBottom: 0,
+    gap: 12, flexWrap: 'wrap', justifyContent: 'flex-start', width: '100%',
+    maxWidth: webLayout.form, alignSelf: 'center',
+  },
+  back: {
+    width: 44, height: 44, justifyContent: 'center', borderRadius: 12,
+    backgroundColor: '#fff', borderWidth: 1, borderColor: '#DBE2F3',
+  },
+  title: { flexGrow: 1, color: '#17213B', fontSize: 24, fontWeight: '700' },
+  columns: { flexDirection: 'row', alignItems: 'flex-start', gap: 20 },
+  content: { flex: 1, minWidth: 0 },
+  sidebar: { width: '33%' },
+  card: {
+    marginHorizontal: 0, marginTop: 16, padding: 20,
+    borderWidth: 1, borderColor: '#E1E7F2', shadowOpacity: 0,
+  },
+  compactCard: { padding: 14 },
+  cardTitle: { fontSize: 16, fontWeight: '700', color: '#111827' },
+  date: { color: '#59647C', fontSize: 13, lineHeight: 20 },
+  stack: { flexDirection: 'column', alignItems: 'flex-start' },
+  reason: { flex: 0, fontSize: 14, lineHeight: 22, maxWidth: '100%' },
+  chip: { maxWidth: '100%' },
+  cvHeader: { flexWrap: 'wrap', rowGap: 0 },
+  download: { minHeight: 44, minWidth: 120, justifyContent: 'center' },
+  preview: { width: '100%', minHeight: 100, justifyContent: 'center' },
+  overlay: { justifyContent: 'center', alignItems: 'center', padding: 12 },
+  dialog: { width: '100%', maxWidth: 520, maxHeight: '95%', borderRadius: 20, paddingBottom: 20 },
+  warning: { color: '#92400E', backgroundColor: '#FFFBEB', padding: 10, borderRadius: 8, marginTop: 10 },
+  error: { color: '#B91C1C', marginTop: 12, lineHeight: 20 },
 });

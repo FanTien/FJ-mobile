@@ -1,5 +1,5 @@
 import { Alert } from '@/utils/feedback';
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   View,
   Text,
@@ -10,6 +10,7 @@ import {
   ActivityIndicator,
   KeyboardAvoidingView,
   Platform,
+  useWindowDimensions,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useNavigation } from '@react-navigation/native';
@@ -17,6 +18,9 @@ import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import type { RootStackParamList } from '@/types';
 import { getMyProfile, updateSkills } from '@/services/employeeService';
 import { Ionicons } from '@expo/vector-icons';
+
+import { webLayout } from '@/config/layout';
+const isWeb = Platform.OS === 'web';
 
 type EditSkillsNav = NativeStackNavigationProp<RootStackParamList, 'EditSkills'>;
 
@@ -62,6 +66,24 @@ const MAX_SKILLS = 30;
 export default function EditSkillsScreen() {
   const navigation = useNavigation<EditSkillsNav>();
   const insets = useSafeAreaInsets();
+  const { width } = useWindowDimensions();
+  const wide = isWeb && width >= webLayout.desktop;
+  const requestId = useRef(0);
+  const saveLock = useRef(false);
+  const scrollRef = useRef<ScrollView>(null);
+  const inputRef = useRef<TextInput>(null);
+  const [loadError, setLoadError] = useState('');
+  const [error, setError] = useState('');
+  const back = () => {
+    if (navigation.canGoBack()) navigation.goBack();
+    else navigation.replace('EmployeeProfile');
+  };
+  const showError = (title: string, message: string) => {
+    if (isWeb) {
+      setError(message);
+      scrollRef.current?.scrollTo({ y: 0, animated: true });
+    } else Alert.alert(title, message);
+  };
 
   // ---- State ----
   const [initialLoading, setInitialLoading] = useState(true);
@@ -71,62 +93,90 @@ export default function EditSkillsScreen() {
 
   // ---- Load kỹ năng hiện tại để pre-fill ----
   const loadSkills = useCallback(async () => {
+    const id = ++requestId.current;
+    setInitialLoading(true);
+    setLoadError('');
     try {
       const profile = await getMyProfile();
+      if (id !== requestId.current) return;
       setSkills(profile.skills ?? []);
     } catch (err: any) {
-      Alert.alert('Lỗi', 'Không thể tải danh sách kỹ năng');
-      navigation.goBack();
+      if (id !== requestId.current) return;
+      if (isWeb) setLoadError(err.response?.data?.message || 'Không thể tải danh sách kỹ năng.');
+      else {
+        Alert.alert('Lỗi', 'Không thể tải danh sách kỹ năng');
+        navigation.goBack();
+      }
     } finally {
-      setInitialLoading(false);
+      if (id === requestId.current) setInitialLoading(false);
     }
   }, [navigation]);
 
   useEffect(() => {
-    loadSkills();
+    void loadSkills();
+    return () => { requestId.current += 1; };
   }, [loadSkills]);
 
   // ---- Thêm kỹ năng từ ô nhập ----
   const handleAdd = () => {
+    if (saveLock.current || initialLoading || loadError) return;
     const trimmed = input.trim();
     if (!trimmed) return;
     if (skills.some((s) => s.toLowerCase() === trimmed.toLowerCase())) {
-      Alert.alert('Trùng lặp', 'Kỹ năng này đã có trong danh sách');
+      showError('Trùng lặp', 'Kỹ năng này đã có trong danh sách');
       return;
     }
     if (skills.length >= MAX_SKILLS) {
-      Alert.alert('Giới hạn', `Tối đa ${MAX_SKILLS} kỹ năng`);
+      showError('Giới hạn', `Tối đa ${MAX_SKILLS} kỹ năng`);
       return;
     }
-    setSkills([...skills, trimmed]);
+    setSkills(prev => prev.length >= MAX_SKILLS || prev.some(skill => skill.toLowerCase() === trimmed.toLowerCase()) ? prev : [...prev, trimmed]);
     setInput('');
+    setError('');
+    if (isWeb) inputRef.current?.focus();
   };
 
   // ---- Xoá kỹ năng khỏi danh sách ----
   // So sánh KHÔNG phân biệt hoa/thường, khớp với check trùng lặp ở handleAdd.
   // (VD: list đang có "react native", tap suggestion "React Native" → vẫn xoá được)
   const handleRemove = (skillToRemove: string) => {
-    setSkills(skills.filter((s) => s.toLowerCase() !== skillToRemove.toLowerCase()));
+    if (saveLock.current || initialLoading || loadError) return;
+    setSkills(prev => prev.filter(skill => skill.toLowerCase() !== skillToRemove.toLowerCase()));
+    setError('');
   };
 
   // ---- Tap gợi ý: đã có thì xoá, chưa có thì thêm ----
   const handleToggleSuggested = (skill: string) => {
+    if (saveLock.current || initialLoading || loadError) return;
     if (skills.some((s) => s.toLowerCase() === skill.toLowerCase())) {
       handleRemove(skill);
     } else {
       if (skills.length >= MAX_SKILLS) {
-        Alert.alert('Giới hạn', `Tối đa ${MAX_SKILLS} kỹ năng`);
+        showError('Giới hạn', `Tối đa ${MAX_SKILLS} kỹ năng`);
         return;
       }
-      setSkills([...skills, skill]);
+      setSkills(prev => prev.length >= MAX_SKILLS || prev.some(value => value.toLowerCase() === skill.toLowerCase()) ? prev : [...prev, skill]);
+      setError('');
     }
   };
 
   // ---- Save ----
   const handleSave = async () => {
+    if (saveLock.current || initialLoading || loadError) return;
+    if (isWeb && input.trim()) {
+      showError('Chưa thêm kỹ năng', 'Bạn còn kỹ năng trong ô nhập. Bấm dấu cộng hoặc Enter để thêm, hoặc xóa ô nhập trước khi lưu.');
+      inputRef.current?.focus();
+      return;
+    }
+    saveLock.current = true;
+    setError('');
     setSaving(true);
     try {
       await updateSkills(skills);
+      if (isWeb) {
+        navigation.popTo('EmployeeProfile', { updatedAt: Date.now() });
+        return;
+      }
       // Quay về EmployeeProfile kèm updatedAt → EmployeeProfile refetch chắc chắn
       // ⚠️ DÙNG popTo() THAY VÌ navigate(): React Navigation v7 sẽ PUSH instance
       // MỚI nếu navigate() tới screen đã có trong stack → user phải back nhiều lần.
@@ -143,16 +193,32 @@ export default function EditSkillsScreen() {
     } catch (err: any) {
       const message =
         err.response?.data?.message || 'Có lỗi xảy ra, vui lòng thử lại';
-      Alert.alert('Lỗi', message);
+      showError('Lỗi', message);
     } finally {
+      saveLock.current = false;
       setSaving(false);
     }
   };
 
+  const webHeader = (
+    <View style={web.header}>
+      <TouchableOpacity accessibilityRole="button" accessibilityLabel="Quay lại" style={web.action} disabled={saving} onPress={back}>
+        <Ionicons name="arrow-back" size={24} color="#4F46E5" />
+      </TouchableOpacity>
+      <Text accessibilityRole="header" style={web.title}>Chỉnh sửa kỹ năng</Text>
+      <TouchableOpacity accessibilityRole="button" style={[web.save, (saving || initialLoading || !!loadError) && web.disabled]}
+        disabled={saving || initialLoading || !!loadError} onPress={handleSave}>
+        {saving && <ActivityIndicator color="#fff" />}
+        <Text style={web.saveText}>{saving ? 'Đang lưu…' : 'Lưu kỹ năng'}</Text>
+      </TouchableOpacity>
+    </View>
+  );
+
   // ===== Render: Loading =====
   if (initialLoading) {
     return (
-      <View style={[styles.container, { paddingTop: insets.top }]}>
+      <View style={[styles.container, { paddingTop: isWeb ? 0 : insets.top }, isWeb && web.page]}>
+        {isWeb ? webHeader : (
         <View style={styles.header}>
           <TouchableOpacity onPress={() => navigation.goBack()} style={styles.headerBtn}>
             <Ionicons name="close" size={24} color="#fff" />
@@ -160,6 +226,7 @@ export default function EditSkillsScreen() {
           <Text style={styles.headerTitle}>Kỹ năng</Text>
           <View style={styles.headerBtn} />
         </View>
+        )}
         <View style={styles.loadingContainer}>
           <ActivityIndicator size="large" color="#4F46E5" />
         </View>
@@ -167,9 +234,22 @@ export default function EditSkillsScreen() {
     );
   }
 
+  if (isWeb && loadError) return (
+    <View style={[styles.container, web.page]}>
+      {webHeader}
+      <View style={styles.loadingContainer}>
+        <Text accessibilityRole="alert" style={web.error}>{loadError}</Text>
+        <TouchableOpacity accessibilityRole="button" style={web.action} onPress={() => void loadSkills()}>
+          <Text style={web.link}>Thử lại</Text>
+        </TouchableOpacity>
+      </View>
+    </View>
+  );
+
   return (
-    <View style={[styles.container, { paddingTop: insets.top }]}>
+    <View style={[styles.container, { paddingTop: isWeb ? 0 : insets.top }, isWeb && web.page]}>
       {/* Header */}
+      {isWeb ? webHeader : (
       <View style={styles.header}>
         <TouchableOpacity onPress={() => navigation.goBack()} style={styles.headerBtn}>
           <Ionicons name="close" size={24} color="#fff" />
@@ -187,25 +267,34 @@ export default function EditSkillsScreen() {
           )}
         </TouchableOpacity>
       </View>
+      )}
 
       <KeyboardAvoidingView
         style={{ flex: 1 }}
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       >
         <ScrollView
+          ref={scrollRef}
           style={styles.scrollView}
-          contentContainerStyle={styles.scrollContent}
-          showsVerticalScrollIndicator={false}
+          contentContainerStyle={[styles.scrollContent, isWeb && web.content]}
+          showsVerticalScrollIndicator={isWeb}
           keyboardShouldPersistTaps="handled"
         >
+          {isWeb && !!error && <Text accessibilityRole="alert" style={web.error}>{error}</Text>}
+          {isWeb && <Text style={web.hint}>Nhập từng kỹ năng rồi bấm dấu cộng hoặc Enter. Các thay đổi chỉ được lưu khi bấm Lưu kỹ năng.</Text>}
+          <View style={wide && web.columns}>
+          <View style={wide && web.main}>
           {/* ===== Ô nhập kỹ năng ===== */}
-          <View style={styles.section}>
+          <View style={[styles.section, isWeb && web.section]}>
             <Text style={styles.sectionTitle}>Thêm kỹ năng</Text>
             <View style={styles.inputRow}>
               <TextInput
+                ref={inputRef}
+                accessibilityLabel="Kỹ năng mới"
+                editable={!saving}
                 style={styles.input}
                 value={input}
-                onChangeText={setInput}
+                onChangeText={value => { setInput(value); setError(''); }}
                 placeholder="VD: React Native, Docker, SQL..."
                 placeholderTextColor="#D1D5DB"
                 autoCapitalize="none"
@@ -216,7 +305,9 @@ export default function EditSkillsScreen() {
               <TouchableOpacity
                 style={[styles.addButton, !input.trim() && styles.addButtonDisabled]}
                 onPress={handleAdd}
-                disabled={!input.trim()}
+                accessibilityRole="button"
+                accessibilityLabel="Thêm kỹ năng"
+                disabled={!input.trim() || saving}
               >
                 <Ionicons name="add" size={24} color="#fff" />
               </TouchableOpacity>
@@ -224,7 +315,7 @@ export default function EditSkillsScreen() {
           </View>
 
           {/* ===== Danh sách kỹ năng hiện tại ===== */}
-          <View style={styles.section}>
+          <View style={[styles.section, isWeb && web.section]}>
             <Text style={styles.sectionTitle}>
               Kỹ năng của bạn ({skills.length}/{MAX_SKILLS})
             </Text>
@@ -235,9 +326,13 @@ export default function EditSkillsScreen() {
             ) : (
               <View style={styles.chipsWrap}>
                 {skills.map((skill, index) => (
-                  <View key={`${skill}-${index}`} style={styles.chip}>
-                    <Text style={styles.chipText}>{skill}</Text>
+                  <View key={`${skill}-${index}`} style={[styles.chip, isWeb && web.chip]}>
+                    <Text style={[styles.chipText, isWeb && web.chipText]}>{skill}</Text>
                     <TouchableOpacity
+                      accessibilityRole="button"
+                      accessibilityLabel={`Xóa kỹ năng ${skill}`}
+                      disabled={saving}
+                      style={isWeb && web.remove}
                       onPress={() => handleRemove(skill)}
                       hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
                     >
@@ -249,8 +344,10 @@ export default function EditSkillsScreen() {
             )}
           </View>
 
+          </View>
+          <View style={wide && web.side}>
           {/* ===== Gợi ý nhanh ===== */}
-          <View style={styles.section}>
+          <View style={[styles.section, isWeb && web.section]}>
             <Text style={styles.sectionTitle}>Gợi ý nhanh</Text>
             <View style={styles.chipsWrap}>
               {SUGGESTED_SKILLS.map((skill) => {
@@ -260,7 +357,10 @@ export default function EditSkillsScreen() {
                 return (
                   <TouchableOpacity
                     key={skill}
-                    style={[styles.suggestChip, exists && styles.suggestChipActive]}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: exists }}
+                    disabled={saving}
+                    style={[styles.suggestChip, isWeb && web.suggestion, exists && styles.suggestChipActive]}
                     onPress={() => handleToggleSuggested(skill)}
                     activeOpacity={0.7}
                   >
@@ -278,6 +378,8 @@ export default function EditSkillsScreen() {
             </View>
           </View>
 
+          </View>
+          </View>
           {/* Bottom spacing với safe area */}
           <View style={{ height: 40 + insets.bottom }} />
         </ScrollView>
@@ -382,4 +484,26 @@ const styles = StyleSheet.create({
   suggestChipActive: { backgroundColor: '#EEF2FF' },
   suggestChipText: { fontSize: 13, color: '#6B7280', fontWeight: '500' },
   suggestChipTextActive: { color: '#4F46E5', fontWeight: '600' },
+});
+
+const web = StyleSheet.create({
+  page: { backgroundColor: '#F4F6FB' },
+  header: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 12, padding: 16, backgroundColor: '#fff' },
+  title: { flex: 1, minWidth: 160, fontSize: 22, fontWeight: '700', color: '#17223B' },
+  action: { minHeight: 44, minWidth: 44, justifyContent: 'center', alignItems: 'center' },
+  save: { minHeight: 44, paddingHorizontal: 16, backgroundColor: '#4F46E5', borderRadius: 10, flexDirection: 'row', alignItems: 'center', gap: 8 },
+  saveText: { color: '#fff', fontWeight: '600' },
+  disabled: { opacity: 0.5 },
+  content: { width: '100%', maxWidth: webLayout.form, alignSelf: 'center', padding: 16 },
+  columns: { flexDirection: 'row', alignItems: 'flex-start', gap: 24 },
+  main: { flex: 1, minWidth: 0 },
+  side: { width: 330, minWidth: 0 },
+  section: { marginHorizontal: 0, marginTop: 0, marginBottom: 16, padding: 20, borderWidth: 1, borderColor: '#E2E8F0', shadowOpacity: 0, elevation: 0 },
+  hint: { color: '#64748B', lineHeight: 22, marginBottom: 16 },
+  error: { color: '#B91C1C', lineHeight: 22, padding: 12 },
+  link: { color: '#4F46E5', fontWeight: '600' },
+  chip: { maxWidth: '100%', paddingVertical: 0, paddingRight: 0 },
+  chipText: { flexShrink: 1, paddingVertical: 8 },
+  remove: { minWidth: 44, minHeight: 44, justifyContent: 'center', alignItems: 'center' },
+  suggestion: { maxWidth: '100%', minHeight: 44, justifyContent: 'center' },
 });

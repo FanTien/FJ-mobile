@@ -32,6 +32,8 @@ import {
   TouchableOpacity,
   RefreshControl,
   Image,
+  Platform,
+  useWindowDimensions,
 } from 'react-native';
 import { useNavigation, useRoute, useFocusEffect } from '@react-navigation/native';
 import type { RouteProp } from '@react-navigation/native';
@@ -53,6 +55,9 @@ import { storage } from '@/services/storage';
 import { Ionicons } from '@expo/vector-icons';
 import { formatSalary } from '@/utils/format';
 
+import { webLayout } from '@/config/layout';
+const isWeb = Platform.OS === 'web';
+
 type CompanyDetailNav = NativeStackNavigationProp<RootStackParamList, 'CompanyDetailUser'>;
 
 /** Định dạng ngày: ISO instant → dd/MM/yyyy */
@@ -71,9 +76,22 @@ function extractErrorMsg(reason: unknown, fallback: string): string {
 }
 
 export default function CompanyDetailUserScreen() {
-  const navigation = useNavigation<CompanyDetailNav>();
   const route = useRoute<RouteProp<RootStackParamList, 'CompanyDetailUser'>>();
   const { companyId } = route.params;
+  return <CompanyDetailContent key={companyId} companyId={companyId} />;
+}
+
+function CompanyDetailContent({ companyId }: { companyId: number }) {
+  const navigation = useNavigation<CompanyDetailNav>();
+  const { width } = useWindowDimensions();
+  const wide = isWeb && width >= webLayout.desktop;
+  const generation = useRef(0);
+  const jobsPending = useRef(false);
+  const reviewsPending = useRef(false);
+  const [logoFailed, setLogoFailed] = useState(false);
+  const [coverFailed, setCoverFailed] = useState(false);
+  const [followError, setFollowError] = useState(false);
+  const [moreError, setMoreError] = useState({ jobs: '', reviews: '' });
 
   // ---- State: thông tin công ty + rating ----
   const [company, setCompany] = useState<CompanyResponse | null>(null);
@@ -134,6 +152,12 @@ export default function CompanyDetailUserScreen() {
    *                          các phần còn lại vẫn hiển thị bình thường.
    */
   const fetchAll = useCallback(async (isRefresh = false) => {
+    const version = ++generation.current;
+    if (isWeb) {
+      setMoreError({ jobs: '', reviews: '' });
+      setFollowStatus(null);
+      setFollowError(false);
+    }
     if (isRefresh) setRefreshing(true);
     else setLoading(true);
     setError('');
@@ -147,10 +171,16 @@ export default function CompanyDetailUserScreen() {
       getFollowStatus(companyId),
     ]);
 
+    if (isWeb && version !== generation.current) return;
+
     // ---- 1. Company lỗi -------------------------------------------------------------
     if (companyRes.status === 'rejected') {
       // Lần đầu tải (chưa từng load được) → không có gì để render → màn hình lỗi + Thử lại
-      if (!companyLoadedRef.current) {
+      if (isWeb && [401, 403, 404].includes(companyRes.reason?.response?.status)) {
+        setCompany(null);
+        companyLoadedRef.current = false;
+      }
+      if (isWeb || !companyLoadedRef.current) {
         setError(extractErrorMsg(companyRes.reason, 'Không thể tải thông tin công ty'));
       }
       // Ngược lại (đang refresh mà company lỗi) → GIỮ dữ liệu cũ, không trắng màn
@@ -210,7 +240,7 @@ export default function CompanyDetailUserScreen() {
     // nếu fail thì KHÔNG update → nút giữ trạng thái trước đó.
     if (followRes.status === 'fulfilled') {
       setFollowStatus(followRes.value);
-    }
+    } else if (isWeb) setFollowError(true);
 
     setLoading(false);
     setRefreshing(false);
@@ -219,7 +249,8 @@ export default function CompanyDetailUserScreen() {
   // useFocusEffect: refetch khi quay về màn hình này
   useFocusEffect(
     React.useCallback(() => {
-      fetchAll();
+      void fetchAll();
+      return () => { if (isWeb) generation.current += 1; };
     }, [fetchAll]),
   );
 
@@ -242,32 +273,44 @@ export default function CompanyDetailUserScreen() {
 
   // ---- Handler: cuộn tới cuối danh sách JOB → load trang kế ----
   const handleLoadMoreJobs = async () => {
-    if (!jobsHasNext || jobsLoadingMore || loading) return;
+    if (!jobsHasNext || jobsLoadingMore || loading || refreshing || jobsPending.current) return;
+    jobsPending.current = true;
+    const version = generation.current;
+    setMoreError(prev => ({ ...prev, jobs: '' }));
     setJobsLoadingMore(true);
     try {
       const data = await getJobsByCompany(companyId, undefined, jobsPage + 1, 20);
-      setJobs((prev) => [...prev, ...data.items]);
+      if (isWeb && version !== generation.current) return;
+      setJobs((prev) => [...prev, ...data.items.filter(item => !prev.some(old => old.id === item.id))]);
       setJobsPage(jobsPage + 1);
       setJobsHasNext(data.hasNext);
     } catch {
-      // Lỗi load thêm → giữ nguyên list hiện tại
+      if (isWeb && version === generation.current)
+        setMoreError(prev => ({ ...prev, jobs: 'Không tải được trang tiếp theo. Bấm Xem thêm để thử lại.' }));
     } finally {
+      jobsPending.current = false;
       setJobsLoadingMore(false);
     }
   };
 
   // ---- Handler: cuộn tới cuối danh sách REVIEW → load trang kế ----
   const handleLoadMoreReviews = async () => {
-    if (!reviewsHasNext || reviewsLoadingMore || loading) return;
+    if (!reviewsHasNext || reviewsLoadingMore || loading || refreshing || reviewsPending.current) return;
+    reviewsPending.current = true;
+    const version = generation.current;
+    setMoreError(prev => ({ ...prev, reviews: '' }));
     setReviewsLoadingMore(true);
     try {
       const data = await getCompanyReviews(companyId, { page: reviewsPage + 1, size: 10 });
-      setReviews((prev) => [...prev, ...data.items]);
+      if (isWeb && version !== generation.current) return;
+      setReviews((prev) => [...prev, ...data.items.filter(item => !prev.some(old => old.id === item.id))]);
       setReviewsPage(reviewsPage + 1);
       setReviewsHasNext(data.hasNext);
     } catch {
-      // Lỗi load thêm → giữ nguyên list hiện tại
+      if (isWeb && version === generation.current)
+        setMoreError(prev => ({ ...prev, reviews: 'Không tải được trang tiếp theo. Bấm Xem thêm để thử lại.' }));
     } finally {
+      reviewsPending.current = false;
       setReviewsLoadingMore(false);
     }
   };
@@ -323,7 +366,7 @@ export default function CompanyDetailUserScreen() {
   // rồi mới gọi API. Nếu API lỗi → ROLLBACK về trạng thái cũ.
   // (Cách này làm nút phản hồi tức thì, không cần chờ mạng.)
   const handleToggleFollow = async () => {
-    if (!company || followBusy) return; // Chưa có company hoặc đang xử lý → bỏ qua
+    if (!company || followBusy || (isWeb && (!followStatus || loading || refreshing))) return; // Chưa có company hoặc đang xử lý → bỏ qua
     setFollowBusy(true);
     const wasFollowing = followStatus?.isFollowing ?? false;
     const baseCount = followStatus?.followerCount ?? company.followerCount;
@@ -331,7 +374,7 @@ export default function CompanyDetailUserScreen() {
     // 1. Đổi UI ngay (optimistic)
     setFollowStatus({
       isFollowing: !wasFollowing,
-      followerCount: baseCount + (wasFollowing ? -1 : 1),
+      followerCount: Math.max(0, baseCount + (wasFollowing ? -1 : 1)),
     });
 
     try {
@@ -344,6 +387,7 @@ export default function CompanyDetailUserScreen() {
     } catch {
       // 3. Lỗi → khôi phục trạng thái trước đó
       setFollowStatus({ isFollowing: wasFollowing, followerCount: baseCount });
+      Alert.alert('Không thể cập nhật', 'Không lưu được trạng thái theo dõi. Vui lòng thử lại.');
     } finally {
       setFollowBusy(false);
     }
@@ -352,8 +396,8 @@ export default function CompanyDetailUserScreen() {
   // Loading
   if (loading && !company) {
     return (
-      <View style={styles.container}>
-        <Header navigation={navigation} />
+      <View style={[styles.container, isWeb && web.page]}>
+        <Header navigation={navigation} onRefresh={() => fetchAll(true)} busy={loading || refreshing} />
         <View style={styles.centerBox}>
           <ActivityIndicator size="large" color="#4F46E5" />
         </View>
@@ -364,8 +408,8 @@ export default function CompanyDetailUserScreen() {
   // Error
   if (error && !company) {
     return (
-      <View style={styles.container}>
-        <Header navigation={navigation} />
+      <View style={[styles.container, isWeb && web.page]}>
+        <Header navigation={navigation} onRefresh={() => fetchAll(true)} busy={loading || refreshing} />
         <View style={styles.centerBox}>
           <Ionicons name="alert-circle-outline" size={48} color="#EF4444" />
           <Text style={styles.errorText}>{error}</Text>
@@ -378,21 +422,26 @@ export default function CompanyDetailUserScreen() {
   }
 
   return (
-    <View style={styles.container}>
-      <Header navigation={navigation} />
+    <View style={[styles.container, isWeb && web.page]}>
+      <Header navigation={navigation} onRefresh={() => fetchAll(true)} busy={loading || refreshing} />
 
       <ScrollView
         style={styles.scrollView}
-        contentContainerStyle={styles.scrollContent}
-        showsVerticalScrollIndicator={false}
-        refreshControl={
+        contentContainerStyle={[styles.scrollContent, isWeb && web.content]}
+        showsVerticalScrollIndicator={isWeb}
+        refreshControl={isWeb ? undefined : (
           <RefreshControl refreshing={refreshing} onRefresh={() => fetchAll(true)} />
-        }
+        )}
       >
+        {isWeb && error && <Text accessibilityRole="alert" style={web.error}>{error}</Text>}
+        {isWeb && company?.coverUrl && !coverFailed && (
+          <Image source={{ uri: company.coverUrl }} style={web.cover}
+            resizeMode="cover" onError={() => setCoverFailed(true)} />
+        )}
         {/* ===== Header công ty: logo + tên + follower ===== */}
-        <View style={styles.companyHeader}>
-          {company?.logoUrl ? (
-            <Image source={{ uri: company.logoUrl }} style={styles.logoImage} />
+        <View style={[styles.companyHeader, isWeb && web.overview]}>
+          {company?.logoUrl && !logoFailed ? (
+            <Image source={{ uri: company.logoUrl }} style={styles.logoImage} onError={() => setLogoFailed(true)} />
           ) : (
             <View style={styles.logoWrap}>
               <Text style={styles.logoText} numberOfLines={1}>{company?.name?.[0] ?? '?'}</Text>
@@ -421,7 +470,8 @@ export default function CompanyDetailUserScreen() {
                   followStatus?.isFollowing && styles.followButtonActive,
                 ]}
                 onPress={handleToggleFollow}
-                disabled={followBusy}
+                accessibilityRole="button"
+                disabled={followBusy || (isWeb && (!followStatus || loading || refreshing))}
                 activeOpacity={0.7}
               >
                 <Ionicons
@@ -435,15 +485,18 @@ export default function CompanyDetailUserScreen() {
                     followStatus?.isFollowing && styles.followButtonTextActive,
                   ]}
                 >
-                  {followStatus?.isFollowing ? 'Đang theo dõi' : 'Theo dõi'}
+                  {isWeb && !followStatus ? (followError ? 'Chưa tải được' : 'Đang kiểm tra…') : followStatus?.isFollowing ? 'Đang theo dõi' : 'Theo dõi'}
                 </Text>
               </TouchableOpacity>
             )}
           </View>
         </View>
 
+        {isWeb && followError && <Text accessibilityRole="alert" style={web.error}>Chưa tải được trạng thái theo dõi. Hãy bấm Làm mới để thử lại.</Text>}
+        <View style={wide && web.columns}>
+        <View style={wide && web.side}>
         {/* ===== Rating tổng quan ===== */}
-        <View style={styles.section}>
+        <View style={[styles.section, isWeb && web.section]}>
           <Text style={styles.sectionTitle}>Đánh giá</Text>
           {sectionErrors.rating ? (
             <View style={styles.inlineErrorRow}>
@@ -489,7 +542,7 @@ export default function CompanyDetailUserScreen() {
         </View>
 
         {/* ===== Thông tin chung ===== */}
-        <View style={styles.section}>
+        <View style={[styles.section, isWeb && web.section]}>
           <Text style={styles.sectionTitle}>Thông tin công ty</Text>
           <View style={styles.infoGrid}>
             <InfoRow icon="business-outline" label="Quy mô" value={company?.companySize || 'Chưa cập nhật'} />
@@ -502,17 +555,19 @@ export default function CompanyDetailUserScreen() {
           </View>
         </View>
 
+        </View>
+        <View style={wide && web.main}>
         {/* ===== Mô tả ===== */}
         {company?.description ? (
-          <View style={styles.section}>
+          <View style={[styles.section, isWeb && web.section]}>
             <Text style={styles.sectionTitle}>Giới thiệu</Text>
             <Text style={styles.paragraph}>{company.description}</Text>
           </View>
         ) : null}
 
         {/* ===== Việc làm của công ty ===== */}
-        <View style={styles.section}>
-          <Text style={styles.sectionTitle}>Việc làm đang tuyển</Text>
+        <View style={[styles.section, isWeb && web.section]}>
+          <Text style={styles.sectionTitle}>{isWeb ? 'Việc làm của công ty' : 'Việc làm đang tuyển'}</Text>
           {sectionErrors.jobs ? (
             <Text style={styles.sectionErrorText}>{sectionErrors.jobs}</Text>
           ) : jobs.length === 0 ? (
@@ -527,7 +582,10 @@ export default function CompanyDetailUserScreen() {
                   onPress={() => navigation.navigate('JobDetailUser', { jobId: job.id })}
                 >
                   <View style={styles.jobRowInfo}>
-                    <Text style={styles.jobRowTitle} numberOfLines={1}>{job.title}</Text>
+                    <Text style={styles.jobRowTitle} numberOfLines={isWeb ? undefined : 1}>{job.title}</Text>
+                    {isWeb && <Text style={styles.jobRowMetaText}>
+                      {job.expired || job.status === 'EXPIRED' ? 'Hết hạn' : 'Đang tuyển'}
+                    </Text>}
                     <View style={styles.jobRowMeta}>
                       <Ionicons name="location-outline" size={12} color="#9CA3AF" />
                       <Text style={styles.jobRowMetaText}>{getCityLabel(job.city)}</Text>
@@ -544,12 +602,15 @@ export default function CompanyDetailUserScreen() {
                   <Ionicons name="chevron-forward" size={18} color="#D1D5DB" />
                 </TouchableOpacity>
               ))}
+              {isWeb && !!moreError.jobs && (
+                <Text accessibilityRole="alert" style={web.error}>{moreError.jobs}</Text>
+              )}
               {jobsLoadingMore && <ActivityIndicator style={styles.loadMoreLoader} color="#4F46E5" />}
               {!jobsHasNext && jobs.length > 0 && (
                 <Text style={styles.endText}>Đã hiển thị toàn bộ việc làm</Text>
               )}
               {jobsHasNext && !jobsLoadingMore && (
-                <TouchableOpacity style={styles.loadMoreBtn} onPress={handleLoadMoreJobs}>
+                <TouchableOpacity accessibilityRole="button" disabled={loading || refreshing} style={styles.loadMoreBtn} onPress={handleLoadMoreJobs}>
                   <Text style={styles.loadMoreText}>Xem thêm việc làm</Text>
                 </TouchableOpacity>
               )}
@@ -558,14 +619,14 @@ export default function CompanyDetailUserScreen() {
         </View>
 
         {/* ===== Đánh giá của người dùng ===== */}
-        <View style={styles.section}>
+        <View style={[styles.section, isWeb && web.section]}>
           <Text style={styles.sectionTitle}>Đánh giá từ người dùng</Text>
 
           {/* Nút Viết / Sửa / Xoá đánh giá — CHỈ hiện với user role USER
               (BE chặn hasRole('USER')). Nếu đã review của mình trong list →
               nút "Sửa đánh giá" + "Xoá đánh giá", ngược lại → "Viết đánh giá". */}
           {isUserRole && !sectionErrors.reviews && (
-            <View style={styles.reviewActionRow}>
+            <View style={[styles.reviewActionRow, isWeb && web.wrap]}>
               {myReview ? (
                 <>
                   <TouchableOpacity
@@ -619,7 +680,7 @@ export default function CompanyDetailUserScreen() {
                       </View>
                     )}
                     <View style={styles.reviewHeaderInfo}>
-                      <Text style={styles.reviewAuthor} numberOfLines={1}>{review.employeeName}</Text>
+                      <Text style={styles.reviewAuthor} numberOfLines={isWeb ? undefined : 1}>{review.employeeName}</Text>
                       <View style={styles.starsRow}>
                         {[1, 2, 3, 4, 5].map((s) => (
                           <Ionicons
@@ -644,12 +705,15 @@ export default function CompanyDetailUserScreen() {
                   ) : null}
                 </View>
               ))}
+              {isWeb && !!moreError.reviews && (
+                <Text accessibilityRole="alert" style={web.error}>{moreError.reviews}</Text>
+              )}
               {reviewsLoadingMore && <ActivityIndicator style={styles.loadMoreLoader} color="#4F46E5" />}
               {!reviewsHasNext && reviews.length > 0 && (
                 <Text style={styles.endText}>Đã hiển thị toàn bộ đánh giá</Text>
               )}
               {reviewsHasNext && !reviewsLoadingMore && (
-                <TouchableOpacity style={styles.loadMoreBtn} onPress={handleLoadMoreReviews}>
+                <TouchableOpacity accessibilityRole="button" disabled={loading || refreshing} style={styles.loadMoreBtn} onPress={handleLoadMoreReviews}>
                   <Text style={styles.loadMoreText}>Xem thêm đánh giá</Text>
                 </TouchableOpacity>
               )}
@@ -657,7 +721,15 @@ export default function CompanyDetailUserScreen() {
           )}
         </View>
 
+        </View>
+        </View>
         {/* Bottom spacing */}
+        {isWeb && Object.keys(sectionErrors).length > 0 && (
+          <TouchableOpacity accessibilityRole="button" disabled={loading || refreshing}
+            style={styles.loadMoreBtn} onPress={() => fetchAll(true)}>
+            <Text style={styles.loadMoreText}>Thử tải lại phần bị lỗi</Text>
+          </TouchableOpacity>
+        )}
         <View style={{ height: 40 }} />
       </ScrollView>
     </View>
@@ -669,7 +741,22 @@ export default function CompanyDetailUserScreen() {
 // ============================================================
 
 /** Header chung — chỉ có nút back + title (USER không có quyền sửa/xoá) */
-function Header({ navigation }: { navigation: CompanyDetailNav }) {
+function Header({ navigation, onRefresh, busy }: {
+  navigation: CompanyDetailNav; onRefresh: () => void; busy: boolean;
+}) {
+  if (isWeb) return (
+    <View style={web.header}>
+      <TouchableOpacity accessibilityRole="button" accessibilityLabel="Quay lại" style={web.action}
+        onPress={() => navigation.canGoBack() ? navigation.goBack() : navigation.navigate('Search', { initialMode: 'company' })}>
+        <Ionicons name="arrow-back" size={22} color="#4F46E5" />
+      </TouchableOpacity>
+      <Text style={web.title}>Chi tiết công ty</Text>
+      <TouchableOpacity accessibilityRole="button" disabled={busy} onPress={onRefresh} style={web.action}>
+        {busy ? <ActivityIndicator color="#4F46E5" /> : <Ionicons name="refresh-outline" size={20} color="#4F46E5" />}
+        <Text style={styles.loadMoreText}>Làm mới</Text>
+      </TouchableOpacity>
+    </View>
+  );
   return (
     <View style={styles.header}>
       <TouchableOpacity onPress={() => navigation.goBack()} style={styles.backButton}>
@@ -691,7 +778,7 @@ function InfoRow({ icon, label, value }: {
       <Ionicons name={icon} size={18} color="#6B7280" style={styles.infoIcon} />
       <View style={styles.infoContent}>
         <Text style={styles.infoLabel}>{label}</Text>
-        <Text style={styles.infoValue} numberOfLines={1}>{value}</Text>
+        <Text style={styles.infoValue} numberOfLines={isWeb ? undefined : 1}>{value}</Text>
       </View>
     </View>
   );
@@ -927,4 +1014,20 @@ const styles = StyleSheet.create({
     fontSize: 13,
     marginVertical: 12,
   },
+});
+
+const web = StyleSheet.create({
+  page: { backgroundColor: '#F4F6FB' },
+  header: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 12, padding: 16, backgroundColor: '#fff' },
+  title: { flex: 1, minWidth: 140, fontSize: 22, fontWeight: '700', color: '#17223B' },
+  action: { minHeight: 44, minWidth: 44, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8 },
+  content: { width: '100%', maxWidth: webLayout.form, alignSelf: 'center', padding: 16 },
+  cover: { width: '100%', height: 200, borderRadius: 16, marginBottom: 16, backgroundColor: '#E2E8F0' },
+  overview: { borderRadius: 16, borderWidth: 1, borderColor: '#E2E8F0', marginBottom: 20, flexWrap: 'wrap' },
+  columns: { flexDirection: 'row', alignItems: 'flex-start', gap: 24 },
+  side: { width: 330, minWidth: 0 },
+  main: { flex: 1, minWidth: 0 },
+  section: { marginHorizontal: 0, marginTop: 0, marginBottom: 20, padding: 20, borderWidth: 1, borderColor: '#E2E8F0', shadowOpacity: 0, elevation: 0 },
+  wrap: { flexWrap: 'wrap' },
+  error: { color: '#B91C1C', lineHeight: 21, marginVertical: 12 },
 });

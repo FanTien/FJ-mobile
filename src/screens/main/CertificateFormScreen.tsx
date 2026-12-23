@@ -1,5 +1,5 @@
 import { Alert } from '@/utils/feedback';
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   View,
   Text,
@@ -10,6 +10,7 @@ import {
   ActivityIndicator,
   KeyboardAvoidingView,
   Platform,
+  useWindowDimensions,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useNavigation, useRoute } from '@react-navigation/native';
@@ -22,6 +23,9 @@ import {
   updateCertificate,
 } from '@/services/employeeService';
 import { Ionicons } from '@expo/vector-icons';
+
+import { webLayout } from '@/config/layout';
+const isWeb = Platform.OS === 'web';
 
 type CertificateFormNav = NativeStackNavigationProp<RootStackParamList, 'CertificateForm'>;
 
@@ -37,11 +41,33 @@ type CertificateFormNav = NativeStackNavigationProp<RootStackParamList, 'Certifi
  *   - issuer / issueDate / expiryDate / credentialUrl: tùy chọn
  */
 export default function CertificateFormScreen() {
-  const navigation = useNavigation<CertificateFormNav>();
   const route = useRoute<RouteProp<RootStackParamList, 'CertificateForm'>>();
-  const insets = useSafeAreaInsets();
+  const certId = route.params?.certId;
+  return <CertificateContent key={certId ?? 'new'} certId={certId} />;
+}
 
-  const certId = route.params?.certId; // undefined = thêm mới
+function CertificateContent({ certId }: { certId?: number }) {
+  const navigation = useNavigation<CertificateFormNav>();
+  const insets = useSafeAreaInsets();
+  const { width } = useWindowDimensions();
+  const wide = isWeb && width >= webLayout.desktop;
+  const compact = isWeb && width < webLayout.tablet;
+  const requestId = useRef(0);
+  const saveLock = useRef(false);
+  const completed = useRef(false);
+  const scrollRef = useRef<ScrollView>(null);
+  const [loadError, setLoadError] = useState('');
+  const [error, setError] = useState('');
+  const back = () => {
+    if (navigation.canGoBack()) navigation.goBack();
+    else navigation.replace('ManageCertificates');
+  };
+  const showError = (title: string, message: string) => {
+    if (isWeb) {
+      setError(message);
+      scrollRef.current?.scrollTo({ y: 0, animated: true });
+    } else Alert.alert(title, message);
+  };
   const isEdit = certId != null;
 
   // ---- State ----
@@ -55,12 +81,20 @@ export default function CertificateFormScreen() {
 
   // ---- Nếu đang sửa → load chứng chỉ cũ để pre-fill ----
   const loadCertificate = useCallback(async () => {
+    if (certId == null) return;
+    const id = ++requestId.current;
+    setInitialLoading(true);
+    setLoadError('');
     try {
       const certs = await getCertificates();
+      if (id !== requestId.current) return;
       const cert = certs.find((c) => c.id === certId);
       if (!cert) {
-        Alert.alert('Lỗi', 'Không tìm thấy chứng chỉ');
-        navigation.goBack();
+        if (isWeb) setLoadError('Chứng chỉ không còn tồn tại hoặc bạn không có quyền xem.');
+        else {
+          Alert.alert('Lỗi', 'Không tìm thấy chứng chỉ');
+          navigation.goBack();
+        }
         return;
       }
       setName(cert.name ?? '');
@@ -69,23 +103,30 @@ export default function CertificateFormScreen() {
       setExpiryDate(cert.expiryDate ? convertApiDateToDisplay(cert.expiryDate) : '');
       setCredentialUrl(cert.credentialUrl ?? '');
     } catch (err: any) {
-      Alert.alert('Lỗi', 'Không thể tải thông tin chứng chỉ');
-      navigation.goBack();
+      if (id !== requestId.current) return;
+      if (isWeb) setLoadError(err.response?.data?.message || 'Không thể tải thông tin chứng chỉ.');
+      else {
+        Alert.alert('Lỗi', 'Không thể tải thông tin chứng chỉ');
+        navigation.goBack();
+      }
     } finally {
-      setInitialLoading(false);
+      if (id === requestId.current) setInitialLoading(false);
     }
   }, [certId, navigation]);
 
   useEffect(() => {
-    if (isEdit) loadCertificate();
+    if (isEdit) void loadCertificate();
     else setInitialLoading(false);
+    return () => { requestId.current += 1; };
   }, [isEdit, loadCertificate]);
 
   // ---- Validate + Save ----
   const handleSave = async () => {
+    if (saveLock.current || initialLoading || loadError) return;
+    setError('');
     // name bắt buộc (giống @NotBlank của BE)
     if (!name.trim()) {
-      Alert.alert('Thiếu thông tin', 'Vui lòng nhập tên chứng chỉ');
+      showError('Thiếu thông tin', 'Vui lòng nhập tên chứng chỉ');
       return;
     }
 
@@ -100,25 +141,40 @@ export default function CertificateFormScreen() {
 
     // Nếu nhập ngày mà chưa đủ → cảnh báo
     if (issueDate && !payload.issueDate) {
-      Alert.alert('Ngày không hợp lệ', 'Vui lòng nhập đủ Ngày cấp (DD/MM/YYYY)');
+      showError('Ngày không hợp lệ', 'Vui lòng nhập ngày cấp có thật theo DD/MM/YYYY.');
       return;
     }
     if (expiryDate && !payload.expiryDate) {
-      Alert.alert('Ngày không hợp lệ', 'Vui lòng nhập đủ Ngày hết hạn (DD/MM/YYYY)');
+      showError('Ngày không hợp lệ', 'Vui lòng nhập ngày hết hạn có thật theo DD/MM/YYYY.');
       return;
     }
     // expiry >= issue (nếu cả 2 có)
     if (payload.issueDate && payload.expiryDate && payload.expiryDate < payload.issueDate) {
-      Alert.alert('Ngày không hợp lệ', 'Ngày hết hạn phải sau Ngày cấp');
+      showError('Ngày không hợp lệ', 'Ngày hết hạn phải bằng hoặc sau ngày cấp.');
       return;
     }
 
+    if (isWeb && credentialUrl.trim()) {
+      try {
+        const url = new URL(credentialUrl.trim());
+        if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw new Error();
+      } catch {
+        showError('Liên kết chưa hợp lệ', 'Liên kết chứng chỉ cần bắt đầu bằng http:// hoặc https:// và có địa chỉ hợp lệ.');
+        return;
+      }
+    }
+    saveLock.current = true;
     setSaving(true);
     try {
       if (isEdit && certId != null) {
         await updateCertificate(certId, payload);
       } else {
         await addCertificate(payload);
+      }
+      completed.current = true;
+      if (isWeb) {
+        navigation.popTo('ManageCertificates', { updatedAt: Date.now() });
+        return;
       }
       // Quay về ManageCertificates kèm updatedAt → refetch danh sách chắc chắn
       // ⚠️ popTo() thay vì navigate(): v7 sẽ PUSH instance mới nếu dùng navigate()
@@ -134,16 +190,32 @@ export default function CertificateFormScreen() {
     } catch (err: any) {
       const message =
         err.response?.data?.message || 'Có lỗi xảy ra, vui lòng thử lại';
-      Alert.alert('Lỗi', message);
+      showError('Lỗi', message);
     } finally {
+      if (!completed.current) saveLock.current = false;
       setSaving(false);
     }
   };
 
+  const webHeader = (
+    <View style={web.header}>
+      <TouchableOpacity accessibilityRole="button" accessibilityLabel="Quay lại" disabled={saving} style={web.action} onPress={back}>
+        <Ionicons name="arrow-back" size={24} color="#4F46E5" />
+      </TouchableOpacity>
+      <Text accessibilityRole="header" style={web.title}>{isEdit ? 'Sửa chứng chỉ' : 'Thêm chứng chỉ'}</Text>
+      <TouchableOpacity accessibilityRole="button" disabled={saving || initialLoading || !!loadError}
+        style={[web.save, (saving || initialLoading || !!loadError) && web.disabled]} onPress={handleSave}>
+        {saving && <ActivityIndicator color="#fff" />}
+        <Text style={web.saveText}>{saving ? 'Đang lưu…' : 'Lưu chứng chỉ'}</Text>
+      </TouchableOpacity>
+    </View>
+  );
+
   // ===== Render: Loading =====
   if (initialLoading) {
     return (
-      <View style={[styles.container, { paddingTop: insets.top }]}>
+      <View style={[styles.container, { paddingTop: isWeb ? 0 : insets.top }, isWeb && web.page]}>
+        {isWeb ? webHeader : (
         <View style={styles.header}>
           <TouchableOpacity onPress={() => navigation.goBack()} style={styles.headerBtn}>
             <Ionicons name="close" size={24} color="#fff" />
@@ -151,6 +223,7 @@ export default function CertificateFormScreen() {
           <Text style={styles.headerTitle}>{isEdit ? 'Sửa chứng chỉ' : 'Thêm chứng chỉ'}</Text>
           <View style={styles.headerBtn} />
         </View>
+        )}
         <View style={styles.loadingContainer}>
           <ActivityIndicator size="large" color="#4F46E5" />
         </View>
@@ -158,9 +231,22 @@ export default function CertificateFormScreen() {
     );
   }
 
+  if (isWeb && loadError) return (
+    <View style={[styles.container, web.page]}>
+      {webHeader}
+      <View style={styles.loadingContainer}>
+        <Text accessibilityRole="alert" style={web.error}>{loadError}</Text>
+        <TouchableOpacity accessibilityRole="button" style={web.action} onPress={() => void loadCertificate()}>
+          <Text style={web.link}>Thử lại</Text>
+        </TouchableOpacity>
+      </View>
+    </View>
+  );
+
   return (
-    <View style={[styles.container, { paddingTop: insets.top }]}>
+    <View style={[styles.container, { paddingTop: isWeb ? 0 : insets.top }, isWeb && web.page]}>
       {/* Header */}
+      {isWeb ? webHeader : (
       <View style={styles.header}>
         <TouchableOpacity onPress={() => navigation.goBack()} style={styles.headerBtn}>
           <Ionicons name="close" size={24} color="#fff" />
@@ -178,21 +264,33 @@ export default function CertificateFormScreen() {
           )}
         </TouchableOpacity>
       </View>
+      )}
 
       <KeyboardAvoidingView
         style={{ flex: 1 }}
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       >
         <ScrollView
+          ref={scrollRef}
           style={styles.scrollView}
-          contentContainerStyle={styles.scrollContent}
-          showsVerticalScrollIndicator={false}
+          contentContainerStyle={[styles.scrollContent, isWeb && web.content]}
+          showsVerticalScrollIndicator={isWeb}
           keyboardShouldPersistTaps="handled"
         >
-          <View style={styles.section}>
+          {isWeb && !!error && <Text accessibilityRole="alert" style={web.error}>{error}</Text>}
+          <View style={wide && web.columns}>
+          {isWeb && <View style={[web.summary, wide && web.side]}>
+            <Ionicons name="ribbon-outline" size={32} color="#4F46E5" />
+            <Text style={web.summaryTitle}>{isEdit ? 'Cập nhật thông tin chứng chỉ' : 'Bổ sung chứng chỉ vào hồ sơ'}</Text>
+            <Text style={web.hint}>Tên chứng chỉ là bắt buộc. Tổ chức cấp, ngày và liên kết xác thực có thể để trống.</Text>
+            <Text style={web.hint}>Để trống ngày hết hạn nếu chứng chỉ không có thời hạn.</Text>
+          </View>}
+          <View style={[styles.section, isWeb && web.section, wide && web.main]}>
             <FormField label="Tên chứng chỉ *" icon="ribbon-outline">
               <TextInput
                 style={styles.input}
+                accessibilityLabel="Tên chứng chỉ"
+                editable={!saving}
                 value={name}
                 onChangeText={setName}
                 placeholder="VD: AWS Certified Developer"
@@ -204,6 +302,8 @@ export default function CertificateFormScreen() {
             <FormField label="Tổ chức cấp" icon="business-outline">
               <TextInput
                 style={styles.input}
+                accessibilityLabel="Tổ chức cấp"
+                editable={!saving}
                 value={issuer}
                 onChangeText={setIssuer}
                 placeholder="VD: Amazon Web Services"
@@ -213,10 +313,12 @@ export default function CertificateFormScreen() {
             </FormField>
 
             {/* Ngày cấp + hết hạn */}
-            <View style={styles.dateRow}>
+            <View style={[styles.dateRow, compact && web.dateColumn]}>
               <View style={styles.dateCol}>
                 <FormField label="Ngày cấp" icon="calendar-outline">
                   <DateInput
+                    editable={!saving}
+                    label="Ngày cấp, ngày/tháng/năm"
                     value={issueDate}
                     onChangeText={setIssueDate}
                   />
@@ -225,6 +327,8 @@ export default function CertificateFormScreen() {
               <View style={styles.dateCol}>
                 <FormField label="Ngày hết hạn" icon="calendar-outline">
                   <DateInput
+                    editable={!saving}
+                    label="Ngày hết hạn, ngày/tháng/năm"
                     value={expiryDate}
                     onChangeText={setExpiryDate}
                   />
@@ -235,6 +339,8 @@ export default function CertificateFormScreen() {
             <FormField label="Link chứng chỉ" icon="link-outline">
               <TextInput
                 style={styles.input}
+                accessibilityLabel="Liên kết chứng chỉ"
+                editable={!saving}
                 value={credentialUrl}
                 onChangeText={setCredentialUrl}
                 placeholder="https://www.credential.net/..."
@@ -246,6 +352,7 @@ export default function CertificateFormScreen() {
             </FormField>
           </View>
 
+          </View>
           {/* Bottom spacing với safe area */}
           <View style={{ height: 40 + insets.bottom }} />
         </ScrollView>
@@ -266,7 +373,11 @@ export default function CertificateFormScreen() {
 function DateInput({
   value,
   onChangeText,
+  editable = true,
+  label,
 }: {
+  label?: string;
+  editable?: boolean;
   value: string;
   onChangeText: (text: string) => void;
 }) {
@@ -282,6 +393,8 @@ function DateInput({
 
   return (
     <TextInput
+      accessibilityLabel={label}
+      editable={editable}
       style={styles.dateInput}
       value={value}
       onChangeText={handleChange}
@@ -312,6 +425,11 @@ function convertDisplayToApiDate(display: string): string | null {
   if (parts.length !== 3) return null;
   const [dd, mm, yyyy] = parts;
   if (dd.length !== 2 || mm.length !== 2 || yyyy.length !== 4) return null;
+  if (!/^\d{2}\/\d{2}\/\d{4}$/.test(display) || Number(yyyy) < 1) return null;
+  const date = new Date(0);
+  date.setUTCFullYear(Number(yyyy), Number(mm) - 1, Number(dd));
+  if (date.getUTCFullYear() !== Number(yyyy) || date.getUTCMonth() !== Number(mm) - 1 ||
+      date.getUTCDate() !== Number(dd)) return null;
   return `${yyyy}-${mm}-${dd}`;
 }
 
@@ -408,4 +526,25 @@ const styles = StyleSheet.create({
     letterSpacing: 2,
     fontVariant: ['tabular-nums'],
   },
+});
+
+const web = StyleSheet.create({
+  page: { backgroundColor: '#F4F6FB' },
+  header: { flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 12, padding: 16, backgroundColor: '#fff' },
+  title: { flex: 1, minWidth: 170, fontSize: 22, fontWeight: '700', color: '#17223B' },
+  action: { minWidth: 44, minHeight: 44, flexDirection: 'row', alignItems: 'center', justifyContent: 'center' },
+  save: { minHeight: 44, paddingHorizontal: 16, backgroundColor: '#4F46E5', borderRadius: 10, flexDirection: 'row', alignItems: 'center', gap: 8 },
+  saveText: { color: '#fff', fontWeight: '600' },
+  disabled: { opacity: 0.5 },
+  content: { width: '100%', maxWidth: webLayout.form, alignSelf: 'center', padding: 16 },
+  columns: { flexDirection: 'row', alignItems: 'flex-start', gap: 24 },
+  side: { width: 300, minWidth: 0 },
+  main: { flex: 1, minWidth: 0 },
+  section: { marginHorizontal: 0, marginTop: 0, marginBottom: 16, padding: 20, borderWidth: 1, borderColor: '#E2E8F0', shadowOpacity: 0, elevation: 0 },
+  summary: { backgroundColor: '#fff', padding: 20, borderRadius: 16, borderWidth: 1, borderColor: '#E2E8F0', marginBottom: 16 },
+  summaryTitle: { fontSize: 18, fontWeight: '700', color: '#17223B', marginTop: 12 },
+  hint: { color: '#64748B', lineHeight: 22, marginTop: 12 },
+  error: { color: '#B91C1C', lineHeight: 22, padding: 12 },
+  link: { color: '#4F46E5', fontWeight: '600' },
+  dateColumn: { flexDirection: 'column' },
 });
