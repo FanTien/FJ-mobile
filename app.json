@@ -1,13 +1,15 @@
 {
   "expo": {
-    "name": "FINDJOB-ANDROID",
-    "slug": "FINDJOB-ANDROID",
+    "name": "FindJob",
+    "slug": "findjob",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
+    "scheme": "findjob",
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "bundleIdentifier": "com.findjob.app"
     },
     "android": {
       "adaptiveIcon": {
@@ -16,10 +18,40 @@
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
-      "predictiveBackGestureEnabled": false
+      "package": "com.findjob.app",
+      "predictiveBackGestureEnabled": false,
+      "intentFilters": [
+        {
+          "action": "VIEW",
+          "autoVerify": true,
+          "data": [
+            {
+              "scheme": "findjob",
+              "host": "callback",
+              "pathPrefix": "/oauth"
+            }
+          ],
+          "category": [
+            "BROWSABLE",
+            "DEFAULT"
+          ]
+        }
+      ]
     },
     "web": {
       "favicon": "./assets/favicon.png"
-    }
+    },
+    "plugins": [
+      "expo-secure-store",
+      "expo-web-browser",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "FindJob cần quyền truy cập thư viện ảnh để chọn ảnh đại diện.",
+          "cameraPermission": "FindJob cần quyền sử dụng camera để chụp ảnh đại diện.",
+          "microphonePermission": false
+        }
+      ]
+    ]
   }
 }
